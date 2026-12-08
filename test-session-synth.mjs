@@ -6,6 +6,7 @@ import path from "node:path"
 import test from "node:test"
 import {
   AGY_SCHEMA_CONTRACT,
+  DEFAULT_BRIDGE_AGENT_BODY,
   VALIDATED_SYNTHESIS_VERSIONS,
   decodeVarint,
   encodeCheckpointConfig,
@@ -474,6 +475,8 @@ test("exclusive no-clobber publish preserves EEXIST collisions untouched, retrie
     const blobRow = reader.get("SELECT data FROM trajectory_metadata_blob WHERE id = 'main'")
     const f6 = walkFields(Buffer.from(blobRow.data)).find(f => f.fieldNumber === 6)
     assert.equal(Buffer.from(f6.bytes).toString("utf8"), freshId)
+    assert.equal(Buffer.from(blobRow.data).includes(Buffer.from(DEFAULT_BRIDGE_AGENT_BODY)), true)
+    assert.match(DEFAULT_BRIDGE_AGENT_BODY, /server restart/i)
   } finally {
     reader.close()
   }
