@@ -965,7 +965,7 @@ export function writeSyntheticSessionDb({
     const cascadeId = String(idGenerator())
     const trajectoryId = randomUUID()
     const initStateId = randomUUID()
-    const rootConversationId = randomUUID()
+    const rootConversationId = cascadeId
     const tmpName = `.synth-${cascadeId}-${process.pid}-${randomBytes(4).toString("hex")}.tmp`
     const tmpPath = path.join(canonicalConv, tmpName)
     const finalPath = path.join(canonicalConv, `${cascadeId}.db`)

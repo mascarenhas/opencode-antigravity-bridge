@@ -468,6 +468,15 @@ test("exclusive no-clobber publish preserves EEXIST collisions untouched, retrie
   const entries = fs.readdirSync(convDir)
   assert.equal(entries.some(f => f.includes(".tmp") || f.endsWith("-wal") || f.endsWith("-shm")), false)
   assert.equal(inspectSessionDbSchema(pub.dbPath).ok, true)
+  // root_conversation_id (field 6) must match cascade_id so agy does not log missing-parent grant lookups
+  const reader = loadSqliteAdapter().openReader(pub.dbPath)
+  try {
+    const blobRow = reader.get("SELECT data FROM trajectory_metadata_blob WHERE id = 'main'")
+    const f6 = walkFields(Buffer.from(blobRow.data)).find(f => f.fieldNumber === 6)
+    assert.equal(Buffer.from(f6.bytes).toString("utf8"), freshId)
+  } finally {
+    reader.close()
+  }
   // Removing owned DB removes ONLY freshId (and any WAL/SHM sidecars), never collidingId
   assert.equal(removeOwnedSyntheticDb({ dbPath: preexistingPath, conversationsDir: convDir, owned: false }), false)
   assert.equal(fs.existsSync(preexistingPath), true)
