@@ -30,15 +30,13 @@ magpie plugin add https://github.com/DylanLIiii/opencode-antigravity-bridge
 | **真正的客户端工具** | 客户端工具以 MCP 原生工具出现，支持并行、多轮、长耗时工具，每个调用只执行一次 | 见[客户端工具行为](#使用说明) |
 | **流式 · 思考 · 图片** | 文本与思考摘要流式输出，支持内联图片输入（需 agy 声明图片能力） | 见 [FAQ](#faq--注意事项) |
 | **用量看得见** | 日志区分实际输入、缓存读写、输出与思考量；Magpie Usage 页可看订阅额度 | 见[上下文与用量](#上下文窗口与压缩) |
-| **模型上下文元数据** | 官方默认声明 512K；选中已校验托管解锁副本后最多声明 1M。模型元数据可进一步降低上限，实际容量仍需验证 | 见[上下文解锁](#可选上下文解锁默认关闭) |
+| **模型上下文与原生会话合成** | 全程使用未修改官方 `agy`（已移除二进制补丁）；按模型窗口声明（最高 1M，GPT-OSS 131K），并在已验证版本上通过原生 SQLite/protobuf 合成与 `session/resume` 承载长历史 | 见[上下文窗口与会话合成](#上下文窗口与压缩) |
 
 可用模型取决于你安装的 agy 版本和账号实际开放的型号：插件会按账号探测后再列出，
-不保证所有 Gemini / Claude / GPT-OSS 型号都可用。
-
-模型发现可使用所选账号已有的 OAuth access token 查询 CloudCode 的上下文、输出和图片能力，
-结果按账号缓存五分钟，刷新失败保留上次结果。设置 `AGY_BRIDGE_CLOUDCODE_METADATA=0`
-可关闭这些凭据读取和元数据请求；WSL 模式不读取 Windows 宿主凭据。元数据不代表
-已验证的 agy 端到端容量。系统指令默认放在首轮 `<external_system_instructions>` 中，
+不保证所有 Gemini / Claude / GPT-OSS 型号都可用。模型规格元数据采用纯本地静态表
+（`model-metadata.mjs`），不在 `agy` 之外读取 OAuth 凭据或直连 Google API。
+在 `agy >= 1.5.22` 上额度查询直接使用官方 `agy usage --json`。
+系统指令默认放在首轮 `<external_system_instructions>` 中，
 `AGY_BRIDGE_SYSTEM_APPEND=1` 才启用 ACP 声明支持的 system append。
 
 ## 省 token 实测
@@ -330,61 +328,26 @@ Magpie 另有插件并发上限 16。池满时优先淘汰空闲进程，然后�
 
 ## 上下文窗口与压缩
 
-插件使用官方 agy 时默认向宿主返回 `limit.context = 512000`，供客户端安排压缩和显示上下文占用。
-只有当前进程选中已校验的托管解锁副本，才能声明超过 512K，默认最多为模型物理上限
-1,048,576（1M）tokens。账号元数据／已知型号限制可进一步降低声明，GPT-OSS 始终不超过 131,072。
-实际容量与输出预留取决于 CLI、模型和账号，还受 checkpoint 阈值及单步输入上限影响；
-大上下文尚未经端到端验证。
+`v0.10.0` 起已彻底移除 `context-unlock` 二进制补丁与本地 512K 声明上限，插件全程仅运行
+未修改的官方 `agy`：
 
-可在 Bridge 进程环境中设置 `AGY_BRIDGE_CONTEXT_WINDOW=256000` 降低声明，重启插件并刷新模型目录。
-该变量接受 1 至 1,048,576 的整数，非法值回到默认策略；有效值仍受当前模式和模型上限约束。
-例如官方模式设置 `700000` 仍最多声明 512,000，只有托管解锁模式才可生效为 700,000。
-窗口声明只改变客户端收到的元数据，不会自行解除 AGY 的限制。
-
-官方 ACP 自 agy 1.5.8 起发送含 `used` / `size` 的 `usage_update`。其中 `size` 是物理窗口元数据：
-本机官方 agy 1.5.9 的 Gemini carbon 探测即使未解锁也报告 `used = 0`、`size = 1048576`。该数值不会解锁 checkpoint 限制，
-也不能据此把官方客户端声明提升至 1M；逐步计费用量仍从本地会话库读取。
-每次提交的 1 MiB 文本预算另由 `AGY_BRIDGE_MAX_PROMPT_TEXT_BYTES` 控制。
-
-#### 可选上下文解锁（默认关闭）
-
-agy 没有原生参数可以放大上下文窗口或解除单条消息 64K 截断，唯一已知办法是与版本、
-架构绑定的机器码补丁，因此它是显式、可恢复的可选项，绝不会自动运行：
-
-```sh
-agy-bridge context status
-agy-bridge context unlock     # 需要 Python 3.8+；复制 agy，只补丁副本
-agy-bridge context disable [--purge]
-```
-
-**Magpie 界面入口**：在 Providers 中右键 Antigravity Bridge 行，选择
-「Antigravity Bridge 上下文设置」，或从侧边栏打开同名页面。选择默认或托管解锁，审阅后确认，
-页面会异步执行并显示结果；失败后可重试，也可恢复默认。保存后重启 Magpie 或重新加载 Bridge 插件，
-再刷新模型目录。页面分别显示已保存模式、下次启动校验结果和当前进程实际模式；已有会话保持原模式。
-入口调用下面同一套补丁流程，上述 CLI 命令继续可用。WSL 模式仅显示状态说明，不能修改宿主机的解锁设置。
-
-补丁只针对已知构建生成受校验的副本。已知旧构建的补丁移除的是 agy 的 256K checkpoint gate，补丁后的阈值约为
-983K（983,040），这是 gate 数值，**不代表已验证 1M 可用容量**；新版本 agy 的长上下文效果同样未经验证。
-
-`unlock` 把官方 `agy` 复制到 `~/.config/magpie-agy-bridge/context-unlock/`
-（`AGY_BRIDGE_CONTEXT_DIR`），用固定且校验 SHA-256 的
-[`agy-patch.py`](https://github.com/lili-luo/dsh-plugin-bundle/tree/0a90ec37c69430608084e33ebc2f891e328c9e89/agy-context-unlock)
-（MIT，Copyright (c) 2026 lili-luo，见 `vendor/agy-context-unlock`）**只补丁副本**，
-复查全部六个 gate，并把来源/补丁脚本/补丁后三者的 SHA-256、版本和架构写入 manifest。
-官方安装从不被修改。若构建未知、gate 不匹配，或官方 agy 之后变化（如 `agy update`），
-桥继续使用官方 agy，客户端声明最多为默认 512K；更新后请重新 `unlock`。`unlock`/`disable` 后重启
-Magpie：agy 二进制在启动时选定，运行中的会话不会切换上下文模式。只有选中已校验的副本
-时，桥才允许向客户端声明超过 512K，默认最多 1,048,576（1M）；模型元数据可降低上限，
-`AGY_BRIDGE_CONTEXT_WINDOW` 可在模式上限内调整，GPT-OSS 仍最多为 131,072。
-选中托管副本后只应用 `AGY_BRIDGE_MAX_PROMPT_TEXT_BYTES`，不再套用官方 agy 的
-180,000 字节上限。该声明只是客户端压缩策略，不是已验证的上限。**限制：**上游仅验证
-agy 1.4.12–1.5.3；本地对 1.5.4 和 1.5.9（macOS arm64）运行固定补丁器的 dry-run 均命中全部六个 gate。
-1.5.9 未生成实际补丁二进制，未进行大上下文推理；这些 dry-run 不扩大上游验证范围，
-1.5.4、1.5.9 及其他平台均未做端到端长上下文运行。
-
-选择副本时会校验官方源文件和副本的 SHA-256。已发布副本按哈希复用，发布失败保留旧的
-manifest；旧副本留到显式 `context disable --purge` 才删除。普通 `disable` 仅关闭选择。
-使用 `--purge` 前请停止仍使用副本的 Magpie 进程。
+- **客户端窗口声明：** 按本地静态模型规格声明（默认最高 `1,048,576`，例如 `gemini-4-neon`
+  为 `1,048,576`、`claude-sonnet-5-5` / `claude-opus-5-5` 为 `1,000,000`、`gpt-oss-120b-medium`
+  始终封顶 `131,072`）。`AGY_BRIDGE_CONTEXT_WINDOW` 可作为可选上限（1–1,048,576）。
+- **原生 SQLite/protobuf 会话合成（`session/resume`）：** 仅当 `agy` 版本命中显式验证白名单
+  （`VALIDATED_SYNTHESIS_VERSIONS`，初始为 `1.5.25`）且通过零额度隔离 `session/new` schema 探测时启用：
+  - 解析并透传官方 `AGY_CLI_AUTO_COMPACT_OVERRIDE`（支持 `700000`、`800K`、`0.5M`、`80%`），
+    并在合成的 `CheckpointConfig`（`enabled: true`）中写入完全一致的阈值；非法语法自动降级交由
+    `agy` 处理且不启用合成提升。
+  - 绝不伪造 `gen_metadata` 计费行：首轮合成回放遵循未修改 `agy` 的 `ceil(bytes / 3)` 启发式边界
+    （强校验上限 `0.80 × threshold × 3`，1M 阈值下为 `2.40 MiB`；第 2 轮起由 `agy` 写入真实计费行）。
+  - 工具历史严格保持原生角色与配对（已验证 `gemini-*` / `claude-*`，含并行调用、`is_error` 与内联图片），
+    单条历史 `tool_result` 超过 `44,000` 字节默认直接拒绝（绝不降级写入 `USER_INPUT`；显式设置
+    `AGY_BRIDGE_TRUNCATE_HISTORICAL_TOOL_RESULTS=1` 可在原生工具步骤内截断）。图片解码内存单独限额
+    （单图 `10 MiB`、总计 `32 MiB`、最多 `64` 张）。
+  - 未知/未验证版本、WSL、无 SQLite 运行时或 `AGY_BRIDGE_SYNTHETIC_SESSION=0` 零写入合成库，回退普通 `session/new`。
+- **升级漂移校验：** 升级 `agy` 前请按 [`docs/agy-drift-runbook.md`](docs/agy-drift-runbook.md)
+  执行 `npm run check:drift`（隔离 schema 探测、`--static` 描述符检查与可选 `--live` 金丝雀）。
 
 生成级用量日志 `agy_bridge_model_usage` 包含账单来源 `gen_metadata` 或 `steps`、
 实际输入、缓存读写、输出、思考量及 `context_tokens`。生成记录提供的
@@ -400,7 +363,7 @@ manifest；旧副本留到显式 `context disable --purge` 才删除。普通 `d
 
 ## Windows 宿主 + 仅安装在 WSL2 的 agy
 
-在 Windows 上启动 Magpie 前设置 `AGY_BRIDGE_WSL_DISTRO=<发行版>`。此时 `AGY_PATH` 是该发行版内的单个 Linux 可执行文件（绝对路径如 `/home/me/.local/bin/agy`，或裸 `agy`）；可选 `AGY_BRIDGE_WSL_EXE` 覆盖 `wsl.exe`。桥不会扫描发行版，也不会回退到原生 agy；配置在重启 Magpie 前固定。要求：WSL interop、标准 `/mnt/<盘符>` 自动挂载、同一发行版的默认账号已登录 agy。原生 Windows/macOS/Linux 不受影响。WSL 模式明确不支持：命名 profile、profile 导入、浏览器 OAuth 账号登录、额度查询、上下文解锁与逐步会话数据库用量（改用估算）；UNC 路径会被拒绝，自定义挂载根不受支持。仅用模拟启动/ACP/MCP 夹具测试，未在真实 Windows/WSL 主机验证。
+在 Windows 上启动 Magpie 前设置 `AGY_BRIDGE_WSL_DISTRO=<发行版>`。此时 `AGY_PATH` 是该发行版内的单个 Linux 可执行文件（绝对路径如 `/home/me/.local/bin/agy`，或裸 `agy`）；可选 `AGY_BRIDGE_WSL_EXE` 覆盖 `wsl.exe`。桥不会扫描发行版，也不会回退到原生 agy；配置在重启 Magpie 前固定。要求：WSL interop、标准 `/mnt/<盘符>` 自动挂载、同一发行版的默认账号已登录 agy。原生 Windows/macOS/Linux 不受影响。WSL 模式明确不支持：命名 profile、profile 导入、浏览器 OAuth 账号登录、额度查询、合成会话重放与逐步会话数据库用量（改用估算）；UNC 路径会被拒绝，自定义挂载根不受支持。仅用模拟启动/ACP/MCP 夹具测试，未在真实 Windows/WSL 主机验证。
 
 ## FAQ / 注意事项
 

@@ -309,7 +309,6 @@ process.env.FAKE_E2E_LIFECYCLE_MODULE = pathToFileURL(lifecycleModule).href
 process.env.AGY_BRIDGE_STATE_FILE = path.join(stateDir, "sessions.json")
 process.env.AGY_BRIDGE_CONVERSATIONS_DIR = stateDir
 process.env.AGY_BRIDGE_ACCOUNTS_DIR = path.join(tmpRoot, "accounts")
-process.env.AGY_BRIDGE_CONTEXT_DIR = path.join(tmpRoot, "context")
 delete process.env.AGY_BRIDGE_WSL_DISTRO
 
 const readLogs = () => fs.existsSync(logFile)

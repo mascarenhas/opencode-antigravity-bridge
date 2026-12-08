@@ -1,5 +1,15 @@
 # Changelog
 
+## 0.10.0
+
+- **Remove binary patching (`context-unlock`) entirely:** Deleted `context-unlock.mjs`, `vendor/agy-context-unlock/`, the Magpie context-settings UI (`context-ui-service.mjs`, `ui/`), and `agy-bridge context` CLI subcommands. The bridge always runs the official unmodified `agy` binary.
+- **Remove the bridge-local 512K context ceiling:** `context-policy.mjs` now declares up to the full model window (default up to 1,048,576 tokens, bounded by model metadata and `AGY_BRIDGE_CONTEXT_WINDOW`; `gpt-oss-120b` remains capped at 131,072).
+- **Unmodified `agy` SQLite/protobuf session synthesis (`protobuf.mjs`, `session-synth.mjs`):** Synthesize ordinary `agy` conversation databases and open them via ACP `session/resume` for both fresh 0-step sessions and multi-turn history rewrites/folds, gated by an explicit validated version allowlist (`VALIDATED_SYNTHESIS_VERSIONS = ["1.5.25"]`) plus a cached zero-token sterile `session/new` schema probe. Writes zero fabricated `gen_metadata` rows, enforces strict native tool provenance (`status = 7` + `Step.field 31` for `is_error`, inline `Media`, no `USER_INPUT` spillover), atomic no-clobber `linkSync` publication, canonical account-root containment, exit-deferred cleanup on rejected/timed-out resumes, split preflight before retiring live processes, separate decoded binary media caps (`10 MiB` per image / `32 MiB` aggregate / `64` images), and strictly at-most-once execution once tool activity starts.
+- **Faithful `AGY_CLI_AUTO_COMPACT_OVERRIDE` support:** Parse documented `agy 1.5.15+` syntax (`700000`, `800K`, `0.5M`, `80%`), apply the identical threshold in both child env (and `WSLENV`) and synthesized `CheckpointConfig` (`enabled: true`), and defer safely without synthetic elevation when given unrecognized syntax.
+- **Official `agy usage --json` on `agy >= 1.5.22`:** Prefer `agy [--gemini_dir=<dir>] usage --json` without creating a temporary `magpie-usage` agent definition; retain the `-p "/usage"` fallback for `agy` `1.1.11`–`1.5.21`.
+- **Pure local model metadata:** Remove all direct OAuth token extraction, macOS Keychain access, and `cloudcode-pa.googleapis.com` HTTP requests from `model-metadata.mjs`; add verified static specs for `gemini-4-neon` and `gemini-pro-orchestrator-neon` (zero direct Google API calls outside `agy`).
+- **`agy` upgrade drift tooling:** Add `docs/agy-drift-runbook.md` and `scripts/check-agy-drift.mjs` (sterile `session/new` schema probe, offline embedded `FileDescriptorProto` verification, and opt-in isolated live canary), always enforcing `AGY_CLI_DISABLE_AUTO_UPDATE="true"`.
+
 ## 0.9.3
 
 - Return agy’s standalone quota and model-capacity warnings as structured 429 and 503 errors. Magpie can try the next routing candidate when the warning arrives before any answer text.

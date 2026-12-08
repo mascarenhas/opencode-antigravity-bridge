@@ -31,7 +31,7 @@ magpie plugin add https://github.com/DylanLIiii/opencode-antigravity-bridge
 | **Real client tools** | Client tools appear as native MCP tools: parallel, multi-round and long-running, each executed once | [What works](#what-works) |
 | **Streaming · thinking · images** | Streamed text and thought summaries; inline image input when agy advertises image support | [Limitations](#limitations) |
 | **Observable usage** | Separates actual input, cache reads/writes, output and thinking; subscription quota in Magpie's Usage page | [Subscription limits](#subscription-limits) |
-| **Model context metadata** | Official default declaration: 512K; up to 1M only with a selected, verified managed unlock. Model metadata can lower these limits; usable capacity remains unverified. | [Context unlock](#optional-context-unlock-off-by-default) |
+| **Model context & session synthesis** | Unmodified `agy` only (no binary patching); declares full model windows (up to 1M, `gpt-oss-120b` capped at 131K) and synthesizes native SQLite/protobuf sessions for `session/resume` on validated `agy` releases. | [Context windows and session synthesis](#context-windows-and-compaction) |
 
 Available models depend on your installed agy and on what each account actually
 offers. The bridge probes each account before listing models; no particular
@@ -666,7 +666,7 @@ The bridge uses the CLI path, not Magpie's remote OAuth implementation.
 
 ## Windows host with agy installed only in WSL2
 
-Set `AGY_BRIDGE_WSL_DISTRO=<distro>` before starting Magpie on Windows. `AGY_PATH` is then one Linux executable inside that distro (absolute path such as `/home/me/.local/bin/agy`, or bare `agy`); optional `AGY_BRIDGE_WSL_EXE` overrides `wsl.exe`. The bridge never scans distros or falls back to a native agy, and the setting is fixed until Magpie restarts. Requirements: WSL interop, the standard `/mnt/<drive>` automount, and agy signed in as the default account of the same distro. Native Windows/macOS/Linux installs are unaffected. Unavailable in WSL mode: named profiles, profile import, browser OAuth account sign-in, quota queries, context unlock and per-step conversation DB usage (estimates are used); UNC paths are rejected, and custom automount roots are unsupported. Tested only with simulated launch/ACP/MCP fixtures, not on a real Windows/WSL host.
+Set `AGY_BRIDGE_WSL_DISTRO=<distro>` before starting Magpie on Windows. `AGY_PATH` is then one Linux executable inside that distro (absolute path such as `/home/me/.local/bin/agy`, or bare `agy`); optional `AGY_BRIDGE_WSL_EXE` overrides `wsl.exe`. The bridge never scans distros or falls back to a native agy, and the setting is fixed until Magpie restarts. Requirements: WSL interop, the standard `/mnt/<drive>` automount, and agy signed in as the default account of the same distro. Native Windows/macOS/Linux installs are unaffected. Unavailable in WSL mode: named profiles, profile import, browser OAuth account sign-in, quota queries, synthetic session replay and per-step conversation DB usage (estimates are used); UNC paths are rejected, and custom automount roots are unsupported. Tested only with simulated launch/ACP/MCP fixtures, not on a real Windows/WSL host.
 
 ## Limitations
 
@@ -793,99 +793,56 @@ time to first model token, or override a client's total request deadline.
 
 ### Context windows and compaction
 
-Model discovery can query CloudCode using the selected account's existing OAuth
-access token for context/output/image metadata. These optional metadata requests
-do not run inference; `AGY_BRIDGE_CLOUDCODE_METADATA=0` disables their credential
-reads and requests. Metadata is cached for five minutes per account, failed
-refreshes retain previous results, and WSL mode never reads host credentials.
-Known model limits fill missing metadata when credentials are available. The
-official-agy default client declaration is 512,000 tokens. Declarations above
-512K require the running process to select a verified managed unlocked copy;
-that mode defaults to the model's physical maximum, up to 1,048,576 (1M) tokens.
-Account metadata or known model limits can lower either declaration, and GPT-OSS
-always stays capped at 131,072. These declarations inform client compaction;
-large context has not been verified end to end. Actual capacity and output
-reserves depend on the CLI, model and account, including AGY's checkpoint
-threshold and per-step input limits.
+Model metadata (`model-metadata.mjs`) is purely local and static — the bridge
+never reads OAuth tokens or calls `cloudcode-pa.googleapis.com` directly outside
+`agy` itself. The bridge-local 512K declaration ceiling has been removed: models
+declare up to their full window (default up to `1,048,576`, e.g. `1,048,576` for
+`gemini-4-neon`, `1,000,000` for `claude-sonnet-5-5` / `claude-opus-5-5`,
+`250,000` for `claude-opus-4-6-thinking`, `65,536` for `gemini-3.1-flash-image`,
+and `131,072` for `gpt-oss-120b-medium`). `AGY_BRIDGE_CONTEXT_WINDOW` acts as an
+optional upper bound (`1`–`1,048,576`); invalid values fall back to the default
+policy.
 
-Set `AGY_BRIDGE_CONTEXT_WINDOW=256000` in the bridge's environment to lower the
-declaration, then restart the plugin and refresh the client's model catalog.
-Valid overrides are integers from 1 to 1,048,576; invalid values use the default
-policy. Overrides remain capped by the selected mode and reported model limits.
-For example, `700000` still declares at most 512,000 with official agy; it can
-declare 700,000 only in managed unlocked mode. This setting changes client-facing
-metadata and cannot itself unlock AGY limits.
+Binary patching (`context-unlock` / `agy-patch.py`) has been removed completely.
+Instead, on validated unmodified `agy` versions (`VALIDATED_SYNTHESIS_VERSIONS`,
+initially `1.5.25`) that also pass a cached zero-token sterile `session/new`
+schema probe, the bridge synthesizes ordinary `agy` SQLite/protobuf sessions and
+opens them via ACP `session/resume`:
 
-Official ACP sends `usage_update` with `used` / `size` starting in agy 1.5.8.
-The `size` field describes the physical window: a local Gemini carbon probe with
-official agy 1.5.9 reports `used = 0`, `size = 1048576` even without an unlock. This metadata does not unlock
-checkpoint limits or justify a 1M official-mode declaration. Per-step billing
-still comes from the local conversation store. The 1 MiB per-submission text
-budget is configured separately with `AGY_BRIDGE_MAX_PROMPT_TEXT_BYTES`.
+- **Auto-compaction threshold (`AGY_CLI_AUTO_COMPACT_OVERRIDE`):** Parses
+  documented `agy 1.5.15+` syntax (`700000`, `800K`, `0.5M`, `80%`, floored and
+  clamped to `[1, modelWindow]`), applies the exact threshold in synthesized
+  `CheckpointConfig` (`enabled: true`) and forwards it in the child `agy` env
+  (including `WSLENV`). Unrecognized values defer to `agy` and disable synthetic
+  elevation rather than inventing a fallback threshold.
+- **Honest upstream bounds (fail-closed):**
+  - Zero fabricated `gen_metadata` rows are written, so Turn 1 of a synthesized
+    multi-turn replay is bounded by unmodified `agy`'s `ceil(bytes / 3)`
+    unmeasured-step heuristic (enforced bridge guard: `0.80 × threshold × 3`,
+    i.e. `2.40 MiB` at `1,048,576` tokens, below `agy`'s `~0.85×` / `~2.55 MiB`
+    cutoff; Turn 2+ uses authentic server-measured `gen_metadata`).
+  - Native unsigned tool history (parallel calls, `is_error`, inline `Media`) is
+    verified for `gemini-*` and `claude-*`; single historical `tool_result` steps
+    above `44,000` UTF-8 bytes fail closed by default (never promoted to
+    `USER_INPUT`; opt-in lossy truncation strictly inside the native tool step is
+    available via `AGY_BRIDGE_TRUNCATE_HISTORICAL_TOOL_RESULTS=1`).
+  - Decoded binary media in synthesized sessions is bounded separately from the
+    `1,024`-byte text-envelope reserve: `10 MiB` per image, `32 MiB` aggregate,
+    and `64` images max.
+  - Unknown/unvalidated `agy` versions, WSL mode, runtimes without SQLite, or
+    `AGY_BRIDGE_SYNTHETIC_SESSION=0` perform zero synthetic DB writes and use
+    ordinary `session/new` (subject to `agy`'s `180 KB` single-prompt limit).
+- **Upgrade validation:** See [`docs/agy-drift-runbook.md`](docs/agy-drift-runbook.md)
+  and `npm run check:drift` (`scripts/check-agy-drift.mjs`) before promoting a
+  new `agy` version into `VALIDATED_SYNTHESIS_VERSIONS`.
 
-#### Optional context unlock (off by default)
-
-agy has no native flag for a larger context window or for its 64K per-message
-clamp. The only known mechanism is a version- and architecture-bound machine-code
-patch, so it is an explicit, reversible opt-in and never runs automatically.
-
-**Magpie entry.** Right-click the Antigravity Bridge row in Providers and choose
-**Antigravity Bridge context**, or open the same page from the sidebar. Choose
-default or managed unlock, review and confirm, then follow the asynchronous result.
-Retry a failure or restore default from the same page. Restart Magpie or reload
-the Bridge plugin after saving, then refresh models. The page separates the saved
-choice, verification for the next start and the running process; existing sessions
-keep their mode. It drives the same patch flow below, and the CLI commands remain
-available. WSL mode explains the limitation and cannot modify the host's unlock state.
-
-The patcher only builds verified copies of known agy builds. On known older
-builds it removes agy's 256K checkpoint gate; the patched threshold is about
-983K (983,040). That is a
-gate value, **not a verified 1M usable capacity**, and long-context behaviour on
-newer agy builds is likewise unverified.
-
-```sh
-agy-bridge context status
-agy-bridge context unlock     # needs Python 3.8+; copies agy, patches only the copy
-agy-bridge context disable [--purge]
-```
-
-`unlock` copies the official `agy` into `~/.config/magpie-agy-bridge/context-unlock/`
-(`AGY_BRIDGE_CONTEXT_DIR`), applies the pinned, SHA-256-checked
-[`agy-patch.py`](https://github.com/lili-luo/dsh-plugin-bundle/tree/0a90ec37c69430608084e33ebc2f891e328c9e89/agy-context-unlock)
-(MIT, Copyright (c) 2026 lili-luo; `vendor/agy-context-unlock`) to the **copy**,
-re-checks all six gates and records source, patcher and patched SHA-256, version
-and architecture in a manifest. The official install is never modified. If the
-build is unknown, a gate does not match, or the official agy later changes (for
-example `agy update`), the bridge keeps using the official agy and the default
-512K client declaration ceiling; run `unlock` again after an update. Restart Magpie after
-`unlock`/`disable`: the agy binary is chosen at start, so running sessions never
-change context mode. Only while a verified copy is selected does the bridge
-allow declarations above 512K, defaulting to up to 1,048,576 (1M) tokens. Model
-metadata may lower this maximum; `AGY_BRIDGE_CONTEXT_WINDOW` can adjust it within
-the mode ceiling, and GPT-OSS stays at 131,072. With the managed copy selected,
-the bridge applies only `AGY_BRIDGE_MAX_PROMPT_TEXT_BYTES`
-instead of the 180,000-byte official-agy clamp. The declared window is a client
-compaction policy, not a verified limit. **Limits:** upstream verified the patch
-on agy 1.4.12-1.5.3 only. Local dry-runs of the pinned script on 1.5.4 and 1.5.9
-(macOS arm64) matched all six gates. No actual patched 1.5.9 binary was created
-and no large-context inference was tested. These dry-runs do not extend the
-upstream validation range; no end-to-end long-context run has been done for
-1.5.4, 1.5.9 or on any other platform.
-
-Selection verifies the SHA-256 of both the official source and the managed copy.
-Published copies are reused by hash; failed publication preserves the previous
-manifest. Old copies remain until `context disable --purge`; ordinary `disable`
-only turns selection off. Stop Magpie processes using those copies before purging.
+On `agy >= 1.5.22`, quota queries use official `agy [--gemini_dir=<dir>] usage --json`
+directly (falling back to `-p "/usage"` on `1.1.11`–`1.5.21`).
 
 Content-free `agy_bridge_model_usage` events identify the billing source
 (`gen_metadata` or `steps`) and record actual input, cache reads/writes, output,
-thinking and `context_tokens`. Generation records can also supply
-`local_context_estimate`, AGY's pre-send estimate. Compare it with billed input
-and session lifecycle events when investigating context changes. Normal
-estimation differences are possible. Events are bounded to 30 per minute and
-can be disabled with `AGY_BRIDGE_EVENTS=0`.
-
+thinking and `context_tokens`. Events are bounded to 30 per minute and can be
+disabled with `AGY_BRIDGE_EVENTS=0`.
 The community context investigation, ACP integration and generation decoder
 informed this change. Reported quota multipliers for larger windows are
 community observations and depend on the current account and CLI.
@@ -906,11 +863,12 @@ community observations and depend on the current account and CLI.
 | `AGY_BRIDGE_MINIMAL_AGENT` | on | `0` keeps agy's default prompt components (about 2,600 more input tokens per model call) |
 | `AGY_BRIDGE_PROMPT_GUARD` | on | `0` disables scoped system metadata/identity normalization |
 | `AGY_BRIDGE_SYSTEM_APPEND` | off | `1` uses advertised ACP system append; otherwise instructions travel in the first user prompt |
-| `AGY_BRIDGE_CLOUDCODE_METADATA` | on | `0` disables metadata credential reads and CloudCode requests; WSL always skips host metadata |
-| `AGY_BRIDGE_CLOUDCODE_URL` | official CloudCode endpoints | optional endpoint override; does not enable default host credential reads for mock/test agy paths |
-| `AGY_BRIDGE_STRIP_TOOL_RECORDS` | off | exactly `1` omits historical tool-result bodies during replay; current-turn results stay complete; reduces recall |
-| `AGY_BRIDGE_MAX_PROMPT_TEXT_BYTES` | 1048576 | total UTF-8 text budget per submission plus session instructions; does not override the separate 180,000-byte ACP ceiling (including image-label reserves); oversized replay tries compact tool records, then omits oldest complete exchanges; irreducible input returns `context_length_exceeded` (`prompt_budget_exceeded` for a summary in the final eight messages) |
-| `AGY_BRIDGE_CONTEXT_WINDOW` | 512000 official / up to 1048576 managed unlocked | client context declaration, integer 1–1048576, capped by the selected mode and model metadata; above 512000 requires a selected, verified managed unlock; GPT-OSS capped at 131072; actual capacity and output reserves remain account dependent |
+| `AGY_CLI_AUTO_COMPACT_OVERRIDE` | model window | documented `agy` syntax (`700000`, `800K`, `0.5M`, `80%`) forwarded to `agy` and written to synthesized `CheckpointConfig`; unrecognized values defer to `agy` and skip synthetic elevation |
+| `AGY_BRIDGE_SYNTHETIC_SESSION` | on | `0` disables SQLite/protobuf session synthesis and uses ordinary `session/new` (`180 KB` per-prompt safe limit) |
+| `AGY_BRIDGE_TRUNCATE_HISTORICAL_TOOL_RESULTS` | off | `1` opts into lossy head+tail truncation strictly inside native `GENERIC` tool steps for historical `tool_result`s exceeding `44,000` bytes (default fails closed; never spills to `USER_INPUT`) |
+| `AGY_BRIDGE_STRIP_TOOL_RECORDS` | off | exactly `1` omits historical tool-result bodies during flattened fallback replay; current-turn results stay complete; reduces recall |
+| `AGY_BRIDGE_MAX_PROMPT_TEXT_BYTES` | 1048576 | explicit UTF-8 text budget ceiling; on flattened fallback replay does not raise `agy`'s separate 180,000-byte per-user-step limit |
+| `AGY_BRIDGE_CONTEXT_WINDOW` | full model window (up to 1048576) | optional client context declaration upper bound, integer 1–1048576, bounded by model metadata; GPT-OSS always capped at 131072 |
 | `AGY_BRIDGE_MODEL_PROBE_WAIT_MS` | 10000 | cold discovery wait for ACP confirmation, concurrent with the CLI catalog; timeout keeps the full CLI catalog |
 | `AGY_BRIDGE_MODEL_CACHE_TTL_MS` | 60000 | freshness of a successful account-scoped ACP catalog, measured from completion; stale results remain available during background refresh |
 | `AGY_BRIDGE_MODEL_PROBE_RETRY_MS` | 15000 | minimum retry delay after an empty, failed or unsupported ACP probe; failures keep the last successful result |

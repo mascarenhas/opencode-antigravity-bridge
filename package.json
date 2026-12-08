@@ -1,6 +1,6 @@
 {
   "name": "@magpie-community/opencode-antigravity-bridge",
-  "version": "0.9.3",
+  "version": "0.10.0",
   "description": "Connect to Antigravity via the official agy CLI with lean prompts and session reuse. Native Magpie accounts share model IDs and use the host account router; OpenCode supports account-prefixed models.",
   "type": "module",
   "main": "./index.mjs",
@@ -17,12 +17,10 @@
     "accounts-import.mjs",
     "accounts-login.mjs",
     "account-ui.mjs",
-    "context-unlock.mjs",
     "context-policy.mjs",
+    "protobuf.mjs",
+    "session-synth.mjs",
     "bin/agy-bridge.mjs",
-    "vendor/agy-context-unlock/agy-patch.py",
-    "vendor/agy-context-unlock/LICENSE",
-    "vendor/agy-context-unlock/PROVENANCE.md",
     "platform.mjs",
     "install.mjs",
     "mcp-server.mjs",
@@ -48,13 +46,13 @@
     "CHANGELOG.md",
     "README.md",
     "README.en.md",
-    "context-ui-service.mjs",
-    "context-ui-task.mjs",
-    "ui/"
+    "docs/agy-drift-runbook.md",
+    "scripts/check-agy-drift.mjs"
   ],
   "scripts": {
-    "test": "node --test test-acp-compat.mjs test-compaction.mjs test-context-ui.mjs test-install.mjs test-opencode2.mjs test-native-accounts.mjs test-turn-timeout.mjs test-agent-notice.mjs test-step-usage.mjs test-step-usage-extra.mjs test-usage.mjs test-compat.mjs test-model-discovery.mjs test-model-metadata.mjs test-platform.mjs test-prompt-guard.mjs test-tool-schema.mjs test-tool-budget.mjs test-signin.mjs test-schema-parity.mjs test-upstream-error.mjs test-auth-retry.mjs test-thought-filter.mjs test-mcp-server.mjs test-accounts-import.mjs test-accounts-login.mjs test-wsl.mjs test-context-unlock.mjs test-bridge-fixes.mjs && node test/array-items-unit.mjs && node test-smoke.mjs",
-    "test:integration": "node test-integration.mjs"
+    "test": "node --test test-acp-compat.mjs test-compaction.mjs test-context-policy.mjs test-session-synth.mjs test-agy-drift.mjs test-install.mjs test-opencode2.mjs test-native-accounts.mjs test-turn-timeout.mjs test-agent-notice.mjs test-step-usage.mjs test-step-usage-extra.mjs test-usage.mjs test-compat.mjs test-model-discovery.mjs test-model-metadata.mjs test-platform.mjs test-prompt-guard.mjs test-tool-schema.mjs test-tool-budget.mjs test-signin.mjs test-schema-parity.mjs test-upstream-error.mjs test-auth-retry.mjs test-thought-filter.mjs test-mcp-server.mjs test-accounts-import.mjs test-accounts-login.mjs test-wsl.mjs test-bridge-fixes.mjs && node test/array-items-unit.mjs && node test-smoke.mjs",
+    "test:integration": "node test-integration.mjs",
+    "check:drift": "node scripts/check-agy-drift.mjs"
   },
   "keywords": [
     "opencode",
@@ -69,32 +67,11 @@
   "magpie": {
     "name": "Antigravity Bridge",
     "summary": {
-      "en": "Official agy CLI bridge with lean prompts, session reuse and observable cache usage. Native Magpie accounts share model IDs and use account routing. Add or import Google accounts, keep existing logins, and manage optional context unlock from the Provider menu.",
-      "zh": "通过官方 agy CLI 接入，精简提示词、复用会话并展示缓存用量。多个原生账号共用模型 ID，支持账号切换与路由；新增或导入 Google 账号并保留已有登录。Provider 菜单提供可选上下文解锁与恢复默认。"
+      "en": "Official unmodified agy CLI bridge with lean prompts, session reuse, native SQLite session synthesis, and observable cache usage. Native Magpie accounts share model IDs and use account routing; add or import Google accounts while keeping existing logins.",
+      "zh": "通过官方未修改 agy CLI 接入，支持精简提示词、会话复用、原生 SQLite 会话合成与缓存用量统计。多个原生账号共用模型 ID 并支持账号路由；可新增或导入 Google 账号并保留已有登录。"
     },
     "icon": "https://raw.githubusercontent.com/yetone/magpie/v0.1.1356/internal/gui/assets/icons/antigravity-color.svg",
-    "maxConcurrency": 16,
-    "page": {
-      "file": "ui/context-bootstrap.html",
-      "title": "Antigravity Bridge context",
-      "titles": {
-        "zh": "Antigravity Bridge 上下文设置"
-      },
-      "service": {
-        "port": 47821,
-        "option": "contextPort"
-      }
-    },
-    "actions": [
-      {
-        "id": "context-settings",
-        "menu": "provider",
-        "title": "Antigravity Bridge context",
-        "titles": {
-          "zh": "Antigravity Bridge 上下文设置"
-        }
-      }
-    ]
+    "maxConcurrency": 16
   },
   "engines": {
     "bun": ">=1.0.0"

@@ -164,12 +164,14 @@ test("WSL opt-in resolves Windows env aliases and replaces directional control r
       agy_bridge_wsl_distro: "Ubuntu", Agy_Bridge_Wsl_Exe: "D:\\WSL tools\\wsl.exe",
       WsLeNv: "OTHER/p:AGY_BRIDGE_TOKEN/u:agy_bridge_control_port/w",
       agy_bridge_token: "fixture", agy_bridge_control_port: "1234",
+      agy_cli_auto_compact_override: "800K",
     } })
     const call = calls[0]
     assert.equal(call.file, "D:\\WSL tools\\wsl.exe")
     assert.deepEqual(call.args, ["-d", "Ubuntu", "--cd", "/mnt/c/work dir", "--exec", "/home/me/agy", ...args])
     assert.equal(call.options.cwd, "C:\\work dir")
-    assert.equal(call.options.env.WSLENV, "OTHER/p:AGY_CLI_DISABLE_AUTO_UPDATE:AGY_BRIDGE_CONTROL_PORT:AGY_BRIDGE_TOKEN")
+    assert.equal(call.options.env.WSLENV, "OTHER/p:AGY_CLI_DISABLE_AUTO_UPDATE:AGY_CLI_AUTO_COMPACT_OVERRIDE:AGY_BRIDGE_CONTROL_PORT:AGY_BRIDGE_TOKEN")
+    assert.equal(call.options.env.AGY_CLI_AUTO_COMPACT_OVERRIDE, "800K")
     assert.equal(call.options.env.AGY_BRIDGE_TOKEN, "fixture")
     assert.equal(call.options.env.agy_bridge_token, undefined)
     assert.ok(!call.args.includes("fixture"))
@@ -189,14 +191,23 @@ test("WSL paths and positional shell preserve literal user arguments without nat
   assert.match(wslMcpShim("C:\\Program Files\\node.exe", "C:\\a'b\\mcp.mjs", "Ubuntu"), /\/mnt\/c\/Program Files\/node.exe/)
 })
 
-test("WSL quota and context unlock reject before touching host credentials or launching", async () => {
+test("WSL quota rejects before touching host credentials or launching", async () => {
   const { fetchUsage } = await import("./usage.mjs")
-  const { unlockContext, findOfficialAgy } = await import("./context-unlock.mjs")
   const env = { agy_bridge_wsl_distro: "Ubuntu" }
   await assert.rejects(fetchUsage("agy", { env, platform: "win32", spawn: () => assert.fail("must not spawn quota") }), /Quota queries are unavailable/)
-  assert.throws(() => unlockContext({ env, platform: "win32", run: () => assert.fail("must not patch") }), /Context unlock is unavailable/)
-  assert.equal(findOfficialAgy(env, "C:\\Users\\test", "win32"), null)
   const { wslPath, wslAgyPath } = await import("./platform.mjs")
   assert.throws(() => wslPath("//server/share", "Ubuntu", "win32"), /UNC/)
   assert.throws(() => wslAgyPath({ ...env, AGY_PATH: "agy --foo; echo bad" }, "win32"), /one executable/)
+})
+
+test("spawnAgy isolatedEnv omits parent env while forcing AGY_CLI_DISABLE_AUTO_UPDATE=true", () => {
+  const parent = Object.freeze({ PATH: "parent-path", SECRET_PARENT: "do-not-leak", AGY_CLI_DISABLE_AUTO_UPDATE: "false" })
+  captureSpawn("linux", parent, calls => {
+    spawnAgy("/opt/agy", ["acp"], { isolatedEnv: true, env: { PATH: "clean-path", AGY_CLI_DISABLE_AUTO_UPDATE: "false" } })
+    const actual = calls[0].options.env
+    assert.equal(actual.SECRET_PARENT, undefined)
+    assert.equal(actual.PATH, "clean-path")
+    assert.equal(actual.AGY_CLI_DISABLE_AUTO_UPDATE, "true")
+    assert.equal(calls[0].options.windowsHide, true)
+  })
 })

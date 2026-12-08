@@ -1,8 +1,7 @@
 #!/usr/bin/env node
-// agy-bridge: account import and optional context unlock for the Magpie bridge.
+// agy-bridge: account management CLI for the Magpie Antigravity bridge.
 import { accountsRootDir, listAccounts } from "../accounts.mjs"
 import { ImportError, importAccount, importManifest, removeAccount, replaceAccountCredential } from "../accounts-import.mjs"
-import { ContextError, contextStatus, disableContext, unlockContext } from "../context-unlock.mjs"
 
 import { wslDistro } from "../platform.mjs"
 
@@ -14,26 +13,14 @@ const USAGE = `Usage:
                                  replace only the credential; conversations stay
   agy-bridge accounts remove <name>
                                  delete the profile on disk (remove its Magpie row too)
-  agy-bridge context status
-  agy-bridge context unlock      copy official agy, patch only the copy (default off)
-  agy-bridge context disable [--purge]
 
-import never overwrites an existing account; use replace for that. Paths are on this machine.
-Restart Magpie after a context change; running sessions keep their current agy.`
-
-function printStatus(status, out) {
-  out(`context unlock: ${status.state}${status.active ? " (active)" : ""}`)
-  out(status.reason)
-  if (status.agyVersion) out(`agy version: ${status.agyVersion}`)
-  if (status.source) out(`source: ${status.source}  sha256 ${status.sourceSha256}`)
-  if (status.patchedSha256) out(`patched sha256: ${status.patchedSha256}`)
-}
+import never overwrites an existing account; use replace for that. Paths are on this machine.`
 
 export function main(argv, { out = console.log, env = process.env } = {}) {
   const [area, action, ...rest] = argv
   try {
-    if (wslDistro(env) && ["accounts", "context"].includes(area)) {
-      out("Windows-to-WSL mode supports only the distro default account; host account import/list and context unlock are unavailable. Run agy inside the configured distro.")
+    if (wslDistro(env) && area === "accounts") {
+      out("Windows-to-WSL mode supports only the distro default account; host account import/list is unavailable. Run agy inside the configured distro.")
       return 1
     }
     if (area === "accounts" && action === "list") {
@@ -64,21 +51,10 @@ export function main(argv, { out = console.log, env = process.env } = {}) {
       out("Remove its row in Magpie too; a remaining row reports that the account needs signing in again.")
       return 0
     }
-    if (area === "context" && action === "status" && rest.length === 0) { printStatus(contextStatus({ env, full: true }), out); return 0 }
-    if (area === "context" && action === "unlock" && rest.length === 0) {
-      printStatus(unlockContext({ env }), out)
-      out("Restart Magpie to use it. Verified upstream only up to agy 1.5.3; no end-to-end long-context run was performed by this tool.")
-      return 0
-    }
-    if (area === "context" && action === "disable" && rest.every(arg => arg === "--purge")) {
-      printStatus(disableContext({ env, purge: rest.includes("--purge") }), out)
-      out("Restart Magpie to return to the official agy.")
-      return 0
-    }
     out(USAGE)
     return area === "--help" || area === "-h" || area === "help" ? 0 : 2
   } catch (error) {
-    if (!(error instanceof ImportError || error instanceof ContextError)) throw error
+    if (!(error instanceof ImportError)) throw error
     console.error(`error: ${error.message}`)
     return 1
   }

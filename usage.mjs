@@ -119,17 +119,15 @@ function usageDisabled(env) {
 // MCP servers and settings behind. Keyring/ADC auth needs no seed. Windows file
 // symlinks require privileges; use a private copy there. A hardlink would let a
 // CLI token refresh write through to the user's original credential.
-async function linkIsolatedAccount(home, geminiDir, platform, fs) {
-  const source = path.join(home, ".gemini", "antigravity-cli", "antigravity-oauth-token")
+async function linkIsolatedFile(source, destination, platform, fs) {
   try {
     await fs.access(source)
   } catch {
     return
   }
-  const appDir = path.join(geminiDir, "antigravity-cli")
-  await fs.mkdir(appDir, { recursive: true, mode: 0o700 })
-  await fs.chmod(appDir, 0o700)
-  const destination = path.join(appDir, "antigravity-oauth-token")
+  const dir = path.dirname(destination)
+  await fs.mkdir(dir, { recursive: true, mode: 0o700 })
+  await fs.chmod(dir, 0o700)
   if (platform === "win32") {
     await fs.copyFile(source, destination, fs.constants.COPYFILE_EXCL)
     await fs.chmod(destination, 0o600)
@@ -140,6 +138,21 @@ async function linkIsolatedAccount(home, geminiDir, platform, fs) {
   } catch (error) {
     if (error.code !== "EEXIST") throw error
   }
+}
+
+async function linkIsolatedAccount(home, geminiDir, platform, fs) {
+  await linkIsolatedFile(
+    path.join(home, ".gemini", "antigravity-cli", "antigravity-oauth-token"),
+    path.join(geminiDir, "antigravity-cli", "antigravity-oauth-token"),
+    platform,
+    fs,
+  )
+  await linkIsolatedFile(
+    path.join(home, ".gemini", "jetski-standalone-oauth-token"),
+    path.join(geminiDir, "jetski-standalone-oauth-token"),
+    platform,
+    fs,
+  )
 }
 
 function stopWindows(child, env, spawnProcess) {
@@ -173,11 +186,19 @@ function stopWindows(child, env, spawnProcess) {
   })
 }
 
-function run(file, args, { cwd, env, deadline, signal, maxOutputBytes, platform, spawnProcess }) {
+function run(file, args, { cwd, env, deadline, signal, maxOutputBytes, platform, spawnProcess, awaitExitOnAbort = false }) {
   return new Promise((resolve, reject) => {
     let child
     let settled = false
     let cleanup
+    let childExited = false
+    let resolveExit
+    const exitBarrier = new Promise(r => { resolveExit = r })
+    const markExited = () => {
+      if (childExited) return
+      childExited = true
+      resolveExit()
+    }
     let bytes = 0
     const stdout = []
     const stderr = []
@@ -185,12 +206,13 @@ function run(file, args, { cwd, env, deadline, signal, maxOutputBytes, platform,
     const stop = () => {
       if (cleanup) return cleanup
       if (!child?.pid) return Promise.resolve()
-      if (platform === "win32") return cleanup = stopWindows(child, env, spawnProcess)
+      const waitExit = () => (awaitExitOnAbort && !childExited ? exitBarrier : Promise.resolve())
+      if (platform === "win32") return cleanup = stopWindows(child, env, spawnProcess).then(waitExit)
       // Only this detached child/group is ours, never an existing user agy.
       try { process.kill(-child.pid, "SIGKILL") } catch {
         try { child.kill("SIGKILL") } catch {}
       }
-      return cleanup = Promise.resolve()
+      return cleanup = waitExit()
     }
     const finish = async (error, result) => {
       if (settled) return
@@ -217,6 +239,10 @@ function run(file, args, { cwd, env, deadline, signal, maxOutputBytes, platform,
       finish(new UsageError("agy usage could not start the CLI."))
       return
     }
+    if (child.exitCode != null || child.signalCode != null) markExited()
+    child.once("exit", markExited)
+    child.once("close", markExited)
+    child.once("error", () => { if (!child.pid) markExited() })
     const collect = chunks => chunk => {
       if (settled) return
       bytes += chunk.length
@@ -242,11 +268,27 @@ function run(file, args, { cwd, env, deadline, signal, maxOutputBytes, platform,
   })
 }
 
+function parseStableVersion(output) {
+  const match = /^(\d+)\.(\d+)\.(\d+)$/.exec(String(output || "").trim())
+  if (!match) return null
+  return match.slice(1).map(Number)
+}
+
+function versionAtLeast(parsed, [minMajor, minMinor, minPatch]) {
+  if (!parsed) return false
+  const [major, minor, patch] = parsed
+  return major > minMajor
+    || (major === minMajor && (minor > minMinor || (minor === minMinor && patch >= minPatch)))
+}
+
 function supportedVersion(output) {
-  const match = /^(\d+)\.(\d+)\.(\d+)$/.exec(output.trim())
-  if (!match) return false
-  const [major, minor, patch] = match.slice(1).map(Number)
-  return major > 1 || major === 1 && (minor > 1 || minor === 1 && patch >= 11)
+  return versionAtLeast(parseStableVersion(output), [1, 1, 11])
+}
+
+// Official `agy usage --json` subcommand shipped in agy 1.5.22.
+// Strict stable semver check: prereleases like 1.5.22-beta do not match.
+export function supportsUsageSubcommand(output) {
+  return versionAtLeast(parseStableVersion(output), [1, 5, 22])
 }
 
 export async function fetchUsage(agy, {
@@ -254,6 +296,7 @@ export async function fetchUsage(agy, {
   timeoutMs = env.AGY_BRIDGE_USAGE_TIMEOUT_MS,
   maxOutputBytes = MAX_OUTPUT_BYTES,
   signal,
+  awaitExitOnAbort = false,
   tempRoot = os.tmpdir(),
   home = os.homedir(),
   geminiDir: fixedGeminiDir,
@@ -284,14 +327,6 @@ export async function fetchUsage(agy, {
       await linkIsolatedAccount(home, geminiDir, platform, fs)
     }
     workDir = owned ? directory : await fs.mkdtemp(path.join(tempRoot, "magpie-agy-usage-work-"))
-    const agentDir = path.join(workDir, ".agents", "agents", "magpie-usage")
-    await fs.mkdir(agentDir, { recursive: true })
-    await fs.writeFile(path.join(agentDir, "agent.md"), [
-      "---", "name: magpie-usage", "description: Read CLI usage only", "mainAgent: true", "subagent: false",
-      "tools: []", "mcpServers: []",
-      "inheritMcp: false", "inheritCustomizations: false", "excludeDefaultComponents: true",
-      "---", "Do not run model prompts or tools.", "",
-    ].join("\n"), { mode: 0o600 })
     const windows = platform === "win32"
     // AGY's native Windows auth launcher invokes rundll32 directly and ignores
     // BROWSER. Shadow that command as well as the POSIX browser launchers.
@@ -316,7 +351,7 @@ export async function fetchUsage(agy, {
     // Merge again to replace a differently-cased Windows BROWSER as well.
     const options = {
       cwd: workDir, env: childEnv({ BROWSER: path.join(workDir, windows ? "open.cmd" : "open") }, platform, launchEnv),
-      deadline, signal, maxOutputBytes, platform, spawnProcess,
+      deadline, signal, maxOutputBytes, platform, spawnProcess, awaitExitOnAbort,
     }
     // Probe the hidden profile flag within the version call. Older CLIs reject
     // it; only then fall back to the user's real Gemini directory. A fixed
@@ -333,10 +368,25 @@ export async function fetchUsage(agy, {
     }
     if (version.code !== 0) throw commandFailure(version.stderr)
     if (!supportedVersion(version.stdout)) throw new UsageError("agy usage reports require a verified agy version 1.1.11 or later. Update the CLI.")
-    const args = [
-      ...(isolated ? [`--gemini_dir=${geminiDir}`] : []),
-      "-p", "/usage", "--output-format", "json", "--agent", "magpie-usage", "--print-timeout", `${Math.max(1, Math.ceil((deadline - Date.now()) / 1000))}s`,
-    ]
+    const nativeUsage = supportsUsageSubcommand(version.stdout)
+    if (!nativeUsage) {
+      const agentDir = path.join(workDir, ".agents", "agents", "magpie-usage")
+      await fs.mkdir(agentDir, { recursive: true })
+      await fs.writeFile(path.join(agentDir, "agent.md"), [
+        "---", "name: magpie-usage", "description: Read CLI usage only", "mainAgent: true", "subagent: false",
+        "tools: []", "mcpServers: []",
+        "inheritMcp: false", "inheritCustomizations: false", "excludeDefaultComponents: true",
+        "---", "Do not run model prompts or tools.", "",
+      ].join("\n"), { mode: 0o600 })
+    }
+    // Flag order matters on agy >= 1.5.22: --gemini_dir MUST precede `usage`,
+    // and `agy usage` does not accept --agent or --print-timeout (run() enforces deadline).
+    const args = nativeUsage
+      ? [...(isolated ? [`--gemini_dir=${geminiDir}`] : []), "usage", "--json"]
+      : [
+          ...(isolated ? [`--gemini_dir=${geminiDir}`] : []),
+          "-p", "/usage", "--output-format", "json", "--agent", "magpie-usage", "--print-timeout", `${Math.max(1, Math.ceil((deadline - Date.now()) / 1000))}s`,
+        ]
     const result = await run(agy, args, options)
     if (result.code !== 0) {
       let failure
