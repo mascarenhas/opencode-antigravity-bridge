@@ -21,7 +21,7 @@
 | 通知过滤与上游错误 | `node --test test-agent-notice.mjs test-upstream-error.mjs test-turn-timeout.mjs` |
 | 提示词与工具 schema | `node --test test-prompt-guard.mjs test-tool-schema.mjs test-schema-parity.mjs test-mcp-server.mjs` |
 | 账号、平台、WSL | `node --test test-native-accounts.mjs test-accounts-import.mjs test-accounts-login.mjs test-platform.mjs test-wsl.mjs` |
-| 用量、模型目录、上下文设置 | `node --test test-usage.mjs test-step-usage.mjs test-step-usage-extra.mjs test-model-discovery.mjs test-context-ui.mjs test-context-unlock.mjs` |
+| 用量、模型目录、会话合成与漂移检查 | `node --test test-usage.mjs test-step-usage.mjs test-step-usage-extra.mjs test-model-discovery.mjs test-context-policy.mjs test-session-synth.mjs test-agy-drift.mjs` |
 | 完整本地检查 | `npm test` |
 
 CI 当前使用 Linux、macOS、Windows 的 Node 24，以及 Windows Node 22；同时在含空格的 checkout

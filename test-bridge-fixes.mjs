@@ -7,8 +7,6 @@ import path from "node:path"
 import { after, test } from "node:test"
 import { fileURLToPath, pathToFileURL } from "node:url"
 import {
-  fetchCloudCodeModels,
-  invalidateModelMetadataCache,
   isReasoningModel,
   resolveModelMetadata,
 } from "./model-metadata.mjs"
@@ -56,48 +54,22 @@ function createCompatBridge() {
   return out
 }
 
-test("CloudCode model metadata sets real context, output, image capabilities, and reasoning", async () => {
-  const accountsDir = path.join(root, "accounts-cloud")
+test("local static model metadata sets real context, output, image capabilities, and reasoning with zero HTTP calls", async () => {
+  const accountsDir = path.join(root, "accounts-static")
   const namedDir = path.join(accountsDir, "alpha")
   fs.mkdirSync(path.join(namedDir, "antigravity-cli"), { recursive: true })
   fs.writeFileSync(
     path.join(namedDir, "antigravity-cli", "antigravity-oauth-token"),
-    JSON.stringify({ token: { access_token: "test-cloudcode-token" } }),
+    JSON.stringify({ token: { access_token: "unused-token-must-not-be-read" } }),
   )
 
-  let metadataRequests = 0
-  const server = http.createServer((req, res) => {
-    metadataRequests++
-    if (req.url === "/v1internal:loadCodeAssist") {
-      res.writeHead(200, { "content-type": "application/json" })
-      res.end(JSON.stringify({ cloudaicompanionProject: "proj-test" }))
-      return
-    }
-    if (req.url === "/v1internal:fetchAvailableModels") {
-      res.writeHead(200, { "content-type": "application/json" })
-      res.end(JSON.stringify({
-        models: {
-          "gemini-3.8-flash-tiered": { maxTokens: 1_048_576, maxOutputTokens: 65_536, supportsImages: true },
-          "claude-opus-5-5-low": { maxTokens: 1_000_000, maxOutputTokens: 128_000, supportsImages: true },
-          "claude-opus-5-5-high": { maxTokens: 1_000_000, maxOutputTokens: 128_000, supportsImages: true },
-          "claude-opus-4-6-thinking": { maxTokens: 250_000, maxOutputTokens: 64_000, supportsImages: true },
-          "gemini-3.1-flash-image": { maxTokens: 65_536, maxOutputTokens: 65_536, supportsImages: true },
-          "gpt-oss-120b-medium": { maxTokens: 131_072, maxOutputTokens: 32_768, supportsImages: false },
-        },
-      }))
-      return
-    }
-    res.writeHead(404)
-    res.end()
-  })
-  await new Promise(resolve => server.listen(0, "127.0.0.1", resolve))
-  const port = server.address().port
-
-  const fakeDir = path.join(root, "fake-cloud-agy")
+  const fakeDir = path.join(root, "fake-static-agy")
   const fakeBin = writeFakeAgy(fakeDir, `
 const args = process.argv.slice(2);
 if (args.includes("models")) {
   console.log([
+    "gemini-4-neon-low Gemini 4 Neon (low)",
+    "gemini-4-neon-high Gemini 4 Neon (high)",
     "gemini-3.8-flash-low Gemini 3.8 Flash (low)",
     "gemini-3.8-flash-high Gemini 3.8 Flash (high)",
     "gemini-pro-orchestrator Orchestrator (Carbon)",
@@ -136,19 +108,17 @@ if (args.includes("acp")) {
   const prev = {
     AGY_PATH: process.env.AGY_PATH,
     AGY_BRIDGE_ACCOUNTS_DIR: process.env.AGY_BRIDGE_ACCOUNTS_DIR,
-    AGY_BRIDGE_CLOUDCODE_URL: process.env.AGY_BRIDGE_CLOUDCODE_URL,
     AGY_BRIDGE_USAGE: process.env.AGY_BRIDGE_USAGE,
   }
+  const realFetch = globalThis.fetch
+  let fetchCalled = false
+  globalThis.fetch = async () => { fetchCalled = true; throw new Error("unexpected network fetch") }
   process.env.AGY_PATH = fakeBin
   process.env.AGY_BRIDGE_ACCOUNTS_DIR = accountsDir
-  process.env.AGY_BRIDGE_CLOUDCODE_URL = `http://127.0.0.1:${port}`
   process.env.AGY_BRIDGE_USAGE = "0"
-  invalidateModelMetadataCache()
 
   try {
-    const cloud = await fetchCloudCodeModels({ key: "dir:" + namedDir, dir: namedDir }, fakeBin, true)
-    assert.equal(cloud.hasCredentials, true)
-    assert.deepEqual(resolveModelMetadata("gemini-3.8-flash", cloud), {
+    assert.deepEqual(resolveModelMetadata("gemini-3.8-flash"), {
       context: 1_048_576,
       output: 65_536,
       supportsImages: true,
@@ -156,34 +126,33 @@ if (args.includes("acp")) {
     assert.equal(isReasoningModel("gemini-pro-orchestrator", undefined), true)
     assert.equal(isReasoningModel("gpt-oss-120b-medium", undefined), false)
 
-    const { AntigravityBridgePlugin } = await import(`./index.mjs?fixes-cloud=${Date.now()}`)
+    const { AntigravityBridgePlugin } = await import(`./index.mjs?fixes-static=${Date.now()}`)
     const plugin = await AntigravityBridgePlugin()
     const models = await plugin.provider.models(plugin.provider, {})
 
-    assert.equal(models["alpha/gemini-3.8-flash"]?.limit.context, 512_000)
+    assert.equal(models["alpha/gemini-4-neon"]?.limit.context, 1_048_576)
+    assert.equal(models["alpha/gemini-4-neon"]?.limit.output, 262_144)
+    assert.equal(models["alpha/gemini-3.8-flash"]?.limit.context, 1_048_576)
     assert.equal(models["alpha/gemini-3.8-flash"]?.limit.output, 65_536)
-    assert.equal(models["alpha/claude-opus-5-5"]?.limit.context, 512_000)
+    assert.equal(models["alpha/claude-opus-5-5"]?.limit.context, 1_000_000)
     assert.equal(models["alpha/claude-opus-5-5"]?.limit.output, 128_000)
     assert.equal(models["alpha/claude-opus-4-6-thinking"]?.limit.context, 250_000)
     assert.equal(models["alpha/claude-opus-4-6-thinking"]?.limit.output, 64_000)
     assert.equal(models["alpha/claude-opus-4-6-thinking"]?.reasoning, true)
     assert.equal(models["alpha/gemini-pro-orchestrator"]?.reasoning, true)
-    assert.equal(models["alpha/gemini-pro-orchestrator"]?.limit.context, 512_000)
+    assert.equal(models["alpha/gemini-pro-orchestrator"]?.limit.context, 1_048_576)
     assert.equal(models["alpha/gemini-pro-orchestrator"]?.limit.output, 262_144)
     assert.equal(models["alpha/gemini-3.1-flash-image"]?.limit.context, 65_536)
     assert.equal(models["alpha/gpt-oss-120b-medium"]?.limit.context, 131_072)
     assert.equal(models["alpha/gpt-oss-120b-medium"]?.limit.output, 32_768)
     assert.equal(models["alpha/gpt-oss-120b-medium"]?.capabilities?.attachment, undefined)
-    const requestsAfterDiscovery = metadataRequests
-    await plugin.provider.models(plugin.provider, {})
-    assert.equal(metadataRequests, requestsAfterDiscovery, "catalog refresh reuses unexpired account metadata")
+    assert.equal(fetchCalled, false, "discovery must never call external Google/CloudCode HTTP APIs")
   } finally {
-    invalidateModelMetadataCache()
+    globalThis.fetch = realFetch
     for (const [k, v] of Object.entries(prev)) {
       if (v === undefined) delete process.env[k]
       else process.env[k] = v
     }
-    await new Promise(resolve => server.close(resolve))
   }
 })
 

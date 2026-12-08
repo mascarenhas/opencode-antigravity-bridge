@@ -51,7 +51,7 @@ export function wslMcpShim(executable, server, distro) {
   return `#!/bin/sh\nexec ${quote(wslPath(executable, distro, "win32"))} ${quote(server)}\n`
 }
 
-const WSL_FORWARDED = ["AGY_CLI_DISABLE_AUTO_UPDATE", "AGY_BRIDGE_CONTROL_PORT", "AGY_BRIDGE_TOKEN"]
+const WSL_FORWARDED = ["AGY_CLI_DISABLE_AUTO_UPDATE", "AGY_CLI_AUTO_COMPACT_OVERRIDE", "AGY_BRIDGE_CONTROL_PORT", "AGY_BRIDGE_TOKEN"]
 
 // WSLENV is case-sensitive and unflagged entries are shared in both directions.
 export function wslForwardedEnv(env) {
@@ -180,14 +180,15 @@ export function childEnv(overrides, platform = process.platform, inherited = pro
 }
 
 export function spawnAgy(file, args, options = {}) {
-  let env = childEnv(options?.env)
+  const { isolatedEnv = false, ...restOptions } = options || {}
+  let env = isolatedEnv ? childEnv(restOptions?.env, process.platform, {}) : childEnv(restOptions?.env)
   const distro = wslDistro(env)
   // The Windows child keeps its native cwd; only the guest sees the /mnt path.
   const command = distro
-    ? wslSpawnSpec(file, args, distro, env, options.cwd ? wslPath(options.cwd, distro) : null)
+    ? wslSpawnSpec(file, args, distro, env, restOptions.cwd ? wslPath(restOptions.cwd, distro) : null)
     : agySpawnSpec(file, args, process.platform, env)
   if (distro) env = wslForwardedEnv(env)
-  return spawn(command.file, command.args, { ...options, ...command.options, windowsHide: true, env })
+  return spawn(command.file, command.args, { ...restOptions, ...command.options, windowsHide: true, env })
 }
 
 export function windowsMcpShim(executable, server) {

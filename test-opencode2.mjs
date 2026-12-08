@@ -14,7 +14,7 @@ const saved = {}
 const isolate = {
   PATH: path.join(root, "bin"), Path: path.join(root, "bin"),
   AGY_PATH: path.join(root, "no-agy"), XDG_DATA_HOME: path.join(root, "data"), LOCALAPPDATA: path.join(root, "local"),
-  AGY_CLI_DISABLE_AUTO_UPDATE: "1", AGY_BRIDGE_STORED_SIGNIN: "skip", AGY_BRIDGE_ACCOUNTS_DIR: path.join(root, "accounts"),
+  AGY_CLI_DISABLE_AUTO_UPDATE: "true", AGY_BRIDGE_STORED_SIGNIN: "skip", AGY_BRIDGE_ACCOUNTS_DIR: path.join(root, "accounts"),
 }
 for (const [k, v] of Object.entries(isolate)) { saved[k] = process.env[k]; process.env[k] = v }
 fs.mkdirSync(path.join(root, "bin"))

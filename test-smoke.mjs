@@ -23,11 +23,9 @@ process.env.AGY_BRIDGE_CONVERSATIONS_DIR = stateDir
 // Catalog and usage tests must not discover the developer's saved accounts.
 const fixtureAccountsDir = path.join(stateDir, "accounts")
 process.env.AGY_BRIDGE_ACCOUNTS_DIR = fixtureAccountsDir
-process.env.AGY_BRIDGE_CONTEXT_DIR = path.join(stateDir, "context")
 process.env.AGY_BRIDGE_MAX_PROCS = "4"
 process.env.AGY_BRIDGE_DETACHED_EVICT_MS = "30000"
 process.env.AGY_BRIDGE_STORED_SIGNIN = "skip"
-process.env.AGY_BRIDGE_CLOUDCODE_METADATA = "0"
 
 // A fake `agy` that speaks ACP on stdio and reaches the client tools the way
 // the real one does: by running `nc 127.0.0.1 <--ide-mcp-port>` from PATH.
@@ -1062,15 +1060,15 @@ const legacyModel = "antigravity-bridge/gemini-test-low"
   check("grouped model declares Magpie and OpenCode reasoning", models["gemini-test"]?.capabilities?.reasoning === true && models["gemini-test"]?.reasoning === true)
   check("Gemini and Claude models expose image input to the host", models["gemini-test"]?.capabilities?.input?.image === true && models["claude-test-medium"]?.capabilities?.input?.image === true)
   check("single-effort models stay ungrouped", models["claude-test-medium"]?.name === "Claude Test (Medium)" && !models["claude-test-medium"]?.variants)
-  check("models declare the official 512K client context window", models["gemini-test"]?.limit?.context === 512000)
+  check("models declare the full 1M default client context window", models["gemini-test"]?.limit?.context === 1048576)
   check("GPT-OSS declares its smaller physical window", models["gpt-oss-120b-medium"]?.limit?.context === 131072)
   process.env.AGY_BRIDGE_CONTEXT_WINDOW = "900000"
-  const expanded = await plugin.provider.models()
-  check("an override above 512K cannot bypass managed unlock", expanded["gemini-test"]?.limit?.context === 512000)
-  check("expanded Gemini windows keep GPT-OSS within its physical window", expanded["gpt-oss-120b-medium"]?.limit?.context === 131072)
+  const bounded = await plugin.provider.models()
+  check("explicit AGY_BRIDGE_CONTEXT_WINDOW acts as an upper bound", bounded["gemini-test"]?.limit?.context === 900000)
+  check("bounded Gemini windows keep GPT-OSS within its physical window", bounded["gpt-oss-120b-medium"]?.limit?.context === 131072)
   for (const invalid of ["0", "-1", "bad", "512000.5", "1048577", "Infinity"]) {
     process.env.AGY_BRIDGE_CONTEXT_WINDOW = invalid
-    check(`invalid context declaration ${invalid} retains the default`, (await plugin.provider.models())["gemini-test"]?.limit?.context === 512000)
+    check(`invalid context declaration ${invalid} retains the default`, (await plugin.provider.models())["gemini-test"]?.limit?.context === 1048576)
   }
   delete process.env.AGY_BRIDGE_CONTEXT_WINDOW
 }
@@ -3414,8 +3412,11 @@ for (const mode of ["ack-first", "original-first", "reject", "auth-error"]) {
     lastOf("user").text.includes("ABORTED-STEERING-731"))
 }
 
-// Issue #34: a fresh process must recover long client histories without losing
-// the orphan result that prompted the replay or changing the client's lineage.
+// Issue #34 & #49: legacy flattened-replay windowing (explicit AGY_BRIDGE_SYNTHETIC_SESSION=0 opt-out).
+// When session synthesis is enabled (default), synthetic-fallback admission is strictly lossless.
+const prevSynthLegacySmoke = process.env.AGY_BRIDGE_SYNTHETIC_SESSION
+process.env.AGY_BRIDGE_SYNTHETIC_SESSION = "0"
+try {
 {
   const summary = "This session is being continued from a previous conversation. issue34-skeleton-summary"
   const messages = [{ role: "user", content: summary }]
@@ -3553,7 +3554,10 @@ for (const oversizedPart of ["arguments", "assistant-text"]) {
   check("issue49 rejects a protected task that exceeds the replay budget", rejected.status === 400 &&
     ["context_length_exceeded", "prompt_budget_exceeded"].includes(payload.error?.code) && rejected.headers.get("x-should-retry") === "false", JSON.stringify(payload))
 }
-
+} finally {
+  if (prevSynthLegacySmoke === undefined) delete process.env.AGY_BRIDGE_SYNTHETIC_SESSION
+  else process.env.AGY_BRIDGE_SYNTHETIC_SESSION = prevSynthLegacySmoke
+}
 for (const recent of [true, false]) {
   const messages = [{ role: "user", content:
     "This session is being continued from a previous conversation. issue34-protected-summary " + "p".repeat(190_000) }]
@@ -5244,52 +5248,30 @@ for (const compacted of [true, false]) {
   fs.rmSync(srcDir, { recursive: true, force: true })
 }
 
-// Context declaration follows the *selected* agy binary: default stays 512K and
-// gpt-oss keeps its own cap; only a verified managed copy raises the client
-// declaration and the per-submission ACP clamp.
+// Context declaration defaults to the full model window on unmodified agy;
+// gpt-oss keeps its 131K cap and AGY_BRIDGE_CONTEXT_WINDOW acts as an upper bound.
 {
-  const ctxRoot = fs.mkdtempSync(path.join(os.tmpdir(), "fake-ctx-"))
-  const run = async (tag, setup) => {
-    const saved = { ...process.env }
-    const state = path.join(ctxRoot, tag)
-    process.env.AGY_BRIDGE_CONTEXT_DIR = state
+  const saved = { ...process.env }
+  try {
     delete process.env.AGY_BRIDGE_CONTEXT_WINDOW
-    const { default: mod } = await import(`./index.mjs?context-${tag}`)
-    setup?.(state)
-    return { mod, restore: () => { for (const key of Object.keys(process.env)) if (!(key in saved)) delete process.env[key]; Object.assign(process.env, saved) } }
+    const { default: mod } = await import("./index.mjs?context-default")
+    const limits = async () => {
+      const models = await (await mod.server({ client: null, directory: os.tmpdir() }, {})).provider.models()
+      return {
+        gemini: models["gemini-4-argon-high"]?.limit.context ?? Object.values(models).find(m => /gemini/.test(m.id))?.limit.context,
+        oss: Object.values(models).find(m => /gpt-oss/.test(m.id))?.limit.context,
+      }
+    }
+    const base = await limits()
+    check("default declares 1M ceiling on unmodified agy and keeps gpt-oss at 131072", base.gemini === 1_048_576 && base.oss === 131_072, JSON.stringify(base))
+    process.env.AGY_BRIDGE_CONTEXT_WINDOW = "900000"
+    check("explicit AGY_BRIDGE_CONTEXT_WINDOW=900000 caps Gemini at 900000", (await limits()).gemini === 900_000)
+    process.env.AGY_BRIDGE_CONTEXT_WINDOW = "300000"
+    check("explicit AGY_BRIDGE_CONTEXT_WINDOW=300000 caps Gemini at 300000", (await limits()).gemini === 300_000)
+  } finally {
+    for (const key of Object.keys(process.env)) if (!(key in saved)) delete process.env[key]
+    Object.assign(process.env, saved)
   }
-  const limits = async mod => {
-    const models = await (await mod.server({ client: null, directory: os.tmpdir() }, {})).provider.models()
-    return { gemini: models["gemini-4-argon-high"]?.limit.context ?? Object.values(models).find(m => /gemini/.test(m.id))?.limit.context,
-      oss: Object.values(models).find(m => /gpt-oss/.test(m.id))?.limit.context }
-  }
-  const off = await run("off")
-  const offLimits = await limits(off.mod)
-  check("default (no unlock) declares 512K and keeps gpt-oss at 131072", offLimits.gemini === 512_000 && offLimits.oss === 131_072, JSON.stringify(offLimits))
-  off.restore()
-
-  const { unlockContext } = await import("./context-unlock.mjs")
-  const gate = mark => ["1", "2", "3A", "3B", "4A", "4B"].map(g => `[${mark}] [Gate ${g}] fake`).join("\n")
-  const fakeRunner = (file, args) => {
-    if (args[0] === "-c") return { code: 0, stdout: "", stderr: "" }
-    if (args.includes("--version")) return { code: 0, stdout: "1.5.4\n", stderr: "" }
-    const binary = args[args.indexOf("--binary") + 1]
-    if (args.includes("--in-place")) { fs.appendFileSync(binary, "\n# patched copy"); return { code: 0, stdout: "", stderr: "" } }
-    return { code: 0, stdout: gate(fs.readFileSync(binary, "utf8").includes("# patched copy") ? "=" : "*").replace(/\[=\] (\[Gate \w+\]) fake/g, "[=] $1 already patched"), stderr: "" }
-  }
-  const on = await run("on", state => {
-    process.env.AGY_BRIDGE_CONTEXT_DIR = state
-    unlockContext({ env: process.env, agyPath: wrapper, run: fakeRunner })
-  })
-  const onLimits = await limits(on.mod)
-  check("a verified managed copy raises the client declaration but gpt-oss keeps its cap",
-    onLimits.gemini === 1_048_576 && onLimits.oss === 131_072, JSON.stringify(onLimits))
-  check("a verified managed copy permits an override above 512K",
-    (process.env.AGY_BRIDGE_CONTEXT_WINDOW = "900000", (await limits(on.mod)).gemini === 900_000))
-  check("explicit AGY_BRIDGE_CONTEXT_WINDOW still applies on top of either mode",
-    (process.env.AGY_BRIDGE_CONTEXT_WINDOW = "300000", (await limits(on.mod)).gemini === 300_000))
-  on.restore()
-  fs.rmSync(ctxRoot, { recursive: true, force: true })
 }
 
 check("all ACP children disable auto update despite the parent false value", inits().length > 0 && inits().every(event => event.update === "true"))

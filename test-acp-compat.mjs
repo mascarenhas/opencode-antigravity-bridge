@@ -134,9 +134,9 @@ Object.assign(process.env, {
   AGY_PATH: executable, COMPAT_LOG: logFile, COMPAT_STOP: path.join(root, "stop"),
   // The fake ACP owns authentication outcomes. Host keychain state must never
   // reject a fixture request or provide credentials to background discovery.
-  AGY_BRIDGE_STORED_SIGNIN: "skip", AGY_BRIDGE_CLOUDCODE_METADATA: "0", AGY_CLI_DISABLE_AUTO_UPDATE: "1",
+  AGY_BRIDGE_STORED_SIGNIN: "skip", AGY_CLI_DISABLE_AUTO_UPDATE: "true",
   AGY_BRIDGE_STATE_FILE: path.join(root, "sessions.json"), AGY_BRIDGE_CONVERSATIONS_DIR: path.join(root, "conversations"),
-  AGY_BRIDGE_ACCOUNTS_DIR: path.join(root, "accounts"), AGY_BRIDGE_CONTEXT_DIR: path.join(root, "context"),
+  AGY_BRIDGE_ACCOUNTS_DIR: path.join(root, "accounts"),
   AGY_BRIDGE_CONFIG_TIMEOUT_MS: "1500", AGY_BRIDGE_START_TIMEOUT_MS: "5000",
 })
 delete process.env.AGY_BRIDGE_WSL_DISTRO
@@ -403,7 +403,7 @@ test("ACP context usage is observed while idle and generating without unlocking 
     assert.equal(response.status, 200, JSON.stringify(body))
     const context = events.filter(event => event.action === "context_usage")
     assert.deepEqual(context.map(event => event.context_tokens), [42, 123456])
-    assert.ok(context.every(event => event.upstream_context_window === 1048576 && event.declared_context_window === 512000))
+    assert.ok(context.every(event => event.upstream_context_window === 1048576 && event.declared_context_window === 900000))
     assert.ok(body.usage.input_tokens < 123456, "rolling occupancy is not per-call billed usage")
   } finally {
     process.stderr.write = write

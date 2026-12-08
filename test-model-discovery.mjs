@@ -109,7 +109,7 @@ Object.assign(process.env, {
   AGY_PATH: executable, AGY_BRIDGE_ACCOUNTS_DIR: accountsDir, AGY_BRIDGE_STATE_FILE: path.join(root, "state.json"),
   AGY_BRIDGE_CONVERSATIONS_DIR: root, AGY_BRIDGE_STEP_USAGE: "0", AGY_BRIDGE_STORED_SIGNIN: "skip", FAKE_CONFIG: configPath, FAKE_LOG: logPath,
   FAKE_CLI: JSON.stringify(CLI),
-  FAKE_LIFECYCLE_PORT: String(lifecycle.address().port), AGY_BRIDGE_CLOUDCODE_METADATA: "0", AGY_CLI_DISABLE_AUTO_UPDATE: "1",
+  FAKE_LIFECYCLE_PORT: String(lifecycle.address().port), AGY_CLI_DISABLE_AUTO_UPDATE: "true",
 })
 delete process.env.AGY_BRIDGE_WSL_DISTRO
 

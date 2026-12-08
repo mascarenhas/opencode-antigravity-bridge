@@ -13,9 +13,19 @@ import { importAccounts, ImportError, readManifest, replaceAccountCredential, sw
 import { createAccountLoginMethod } from "./accounts-login.mjs"
 import { NativeAccountError, nativeAccount, nativeAccountResult, nativeAccountSlot, nativeModelId } from "./native-accounts.mjs"
 import { ACCOUNT_ACTIONS, ACCOUNT_NAME_PROMPT } from "./account-ui.mjs"
-import { selectAgy } from "./context-unlock.mjs"
-import { declaredContextWindow } from "./context-policy.mjs"
-import { startContextService } from "./context-ui-service.mjs"
+import { declaredContextWindow, resolveAutoCompactThreshold } from "./context-policy.mjs"
+import {
+  SyntheticSessionError,
+  getCachedSchemaProbe,
+  hasSqliteWriter,
+  isValidatedSynthesisVersion,
+  materializeSyntheticSteps,
+  planSyntheticSession,
+  removeOwnedSyntheticDb,
+  resolveWritableConversationsDir,
+  verifyAgyRuntimeSchema,
+  writeSyntheticSessionDb,
+} from "./session-synth.mjs"
 import { sanitizeSystemPrompt } from "./prompt-guard.mjs"
 import { classifyUpstreamError } from "./upstream-error.mjs"
 import { latestGenerationIdx, latestModelStep, modelUsageCursor, modelUsageAfter, sessionDbPath } from "./step-usage.mjs"
@@ -28,7 +38,7 @@ import { fitTools } from "./tool-budget.mjs"
 import { backgroundBlocked, cannotSignIn, forgetStoredSignIn, storedEmail, storedSignInNow } from "./signin.mjs"
 import { AGY_MANUAL, installAgy, keepAgyCurrent } from "./install.mjs"
 import { COMPACTION_INSTRUCTIONS, compactionPrompts, openCodeCompactionStart } from "./compaction.mjs"
-import { fetchCloudCodeModels, getCachedCloudCodeModels, invalidateModelMetadataCache, isReasoningModel, resolveModelMetadata } from "./model-metadata.mjs"
+import { isReasoningModel, resolveModelMetadata } from "./model-metadata.mjs"
 
 const PACKAGE_METADATA = JSON.parse(fs.readFileSync(new URL("./package.json", import.meta.url), "utf8"))
 export const MIN_AGY_VERSION = "1.4.12"
@@ -188,15 +198,101 @@ function configuredTimeout(name, fallback) {
 
 function contextWindow(model, liveContext = null) {
   return declaredContextWindow({
-    model, physical: liveContext, unlocked: agyUnlocked(), requested: process.env.AGY_BRIDGE_CONTEXT_WINDOW,
+    model, physical: liveContext, requested: process.env.AGY_BRIDGE_CONTEXT_WINDOW,
   })
 }
 
-// The agy binary is chosen once per bridge process: the official install, or the
-// verified bridge-managed unlocked copy when the user ran `agy-bridge context
-// unlock`. Changing that setting takes effect after Magpie restarts, so a live
-// process pool and its sessions never switch context mode mid-conversation.
-let cachedAgyUnlocked = false
+function syntheticSessionEnabled() {
+  return !/^(?:0|false|off|no|disabled)$/i.test(String(process.env.AGY_BRIDGE_SYNTHETIC_SESSION ?? "").trim())
+}
+
+function truncateHistoricalToolResultsEnabled() {
+  return /^(?:1|true|on|yes)$/i.test(String(process.env.AGY_BRIDGE_TRUNCATE_HISTORICAL_TOOL_RESULTS ?? "").trim())
+}
+
+function modelFamilyOf(model) {
+  const id = String(model || "").trim().toLowerCase()
+  if (/^gemini(?:[-.]|$)/.test(id)) return "gemini"
+  if (/^claude(?:[-.]|$)/.test(id)) return "claude"
+  if (/^gpt(?:[-.]|$)/.test(id)) return "gpt"
+  return id || "unknown"
+}
+
+function autoCompactResolutionForModel(model) {
+  const meta = resolveModelMetadata(model)
+  const modelWindow = contextWindow(model, meta?.context ?? null)
+  return resolveAutoCompactThreshold({
+    envValue: process.env.AGY_CLI_AUTO_COMPACT_OVERRIDE,
+    modelWindow,
+  })
+}
+
+function sessionModelPolicy(model) {
+  const autoCompact = autoCompactResolutionForModel(model)
+  return {
+    autoCompact,
+    threshold: autoCompact.deferToAgy ? null : autoCompact.resolvedThreshold,
+    deferToAgy: autoCompact.deferToAgy,
+    family: modelFamilyOf(model),
+  }
+}
+
+function sameSessionModelPolicy(a, b) {
+  if (!a || !b) return false
+  return a.threshold === b.threshold &&
+    a.deferToAgy === b.deferToAgy &&
+    a.family === b.family
+}
+
+function buildSyntheticPlan(body, {
+  callerWorkDir = "",
+  instructions = "",
+  instructionsInSession = false,
+  model = "",
+  supportsImages = true,
+  resolvedCompactThreshold,
+}) {
+  const canonical = canonicalBody(body)
+  const { history, messages: current } = trailingMessages(canonical)
+  const reminder = outputFormatReminder(canonical)
+  const currentPromptParts = mergePromptParts(renderTurnMessagesParts(current), reminder)
+  const rawSys = systemText(canonical)
+  const sysText = instructionsInSession
+    ? (instructions ? outgoingSystemText(instructions) : "")
+    : (rawSys.trim() ? outgoingSystemText(rawSys) : "")
+  const plan = planSyntheticSession({
+    messages: canonical.messages,
+    historyMessages: history,
+    currentMessages: current,
+    currentPromptParts,
+    outputReminderParts: reminder,
+    renderHistoricalMessageParts: message => renderTurnMessageParts(message, false, false),
+    renderTrailingMessagesParts: msgs => renderTurnMessagesParts(msgs),
+    systemText: sysText,
+    workDirNoteText: !instructionsInSession && callerWorkDir ? workDirNote(callerWorkDir) : "",
+    instructionsInSession,
+    model: model || "",
+    supportsImages,
+    resolvedCompactThreshold,
+    mapToolName: name => IDE_TOOL_PREFIX + name,
+    truncateHistoricalToolResults: truncateHistoricalToolResultsEnabled(),
+    compacted: openCodeCompactionStart(canonical.messages) >= 0 || hasRecentCompactionSummary(canonical),
+  })
+  const explicitLimit = promptTextLimit()
+  const singlePromptPlusSys = (plan.stats.finalPromptBytes ?? plan.stats.totalTextBytes) +
+    (instructionsInSession ? Buffer.byteLength(sysText, "utf8") : 0)
+  if (singlePromptPlusSys > explicitLimit ||
+    (Object.hasOwn(process.env, "AGY_BRIDGE_MAX_PROMPT_TEXT_BYTES") && plan.stats.totalTextBytes > explicitLimit)) {
+    const measured = Math.max(singlePromptPlusSys, plan.stats.totalTextBytes)
+    throw new ConflictError(
+      `prompt is too long: agy bridge synthetic history would submit ${measured} UTF-8 text bytes (limit ${explicitLimit}). ` +
+      "Raise AGY_BRIDGE_MAX_PROMPT_TEXT_BYTES or compact the conversation. No model prompt or tool result from this request was sent.",
+      hasRecentCompactionSummary(canonical) ? "prompt_budget_exceeded" : "context_length_exceeded",
+    )
+  }
+  return { plan, history, current }
+}
+// The official unmodified agy binary is discovered once per search-env key.
 let cachedAgyError = null
 let cachedAgySearchKey = null
 
@@ -208,13 +304,11 @@ function findAgy() {
     const wslPath = wslAgyPath(env)
     if (wslPath) {
       cachedAgySearchKey = "__wsl__"
-      cachedAgyUnlocked = false
       return cachedAgyPath = wslPath
     }
   } catch (error) {
     cachedAgyPath = null
     cachedAgySearchKey = null
-    cachedAgyUnlocked = false
     cachedAgyError = error.message
     return null
   }
@@ -227,24 +321,16 @@ function findAgy() {
     } catch {}
   }
   cachedAgyPath = null
-  cachedAgyUnlocked = false
   cachedAgySearchKey = searchKey
   const candidates = agyCandidates(env, home)
   for (const candidate of candidates) {
     try {
       fs.accessSync(candidate, fs.constants.X_OK)
-      const selected = selectAgy(candidate, env)
-      cachedAgyUnlocked = selected.unlocked
-      cachedAgyPath = selected.path
+      cachedAgyPath = candidate
       return cachedAgyPath
     } catch {}
   }
   return null
-}
-
-function agyUnlocked() {
-  findAgy()
-  return cachedAgyUnlocked
 }
 
 function execOnce(file, args, opts = {}) {
@@ -776,10 +862,8 @@ function promptTextLimit() {
 // its wrappers/timestamps, and reserve text for each uploaded image's label/URI.
 // Raising the bridge budget cannot raise this upstream per-user-step limit.
 const OFFICIAL_ACP_PROMPT_TEXT_BYTES = 180_000
-// The unlocked copy removes agy's 64K user-input clamp (gates 4A/4B), so only
-// the bridge's own total submission budget applies.
 function acpPromptTextLimit() {
-  return agyUnlocked() ? promptTextLimit() : OFFICIAL_ACP_PROMPT_TEXT_BYTES
+  return OFFICIAL_ACP_PROMPT_TEXT_BYTES
 }
 function acpPromptTextBytes(parts) {
   return promptTextBytes(parts) + parts.filter(part => part.type === "image").length * 1024
@@ -1109,6 +1193,7 @@ class Turn {
     this.steeringFallback = null
     this.promptInFlight = false
     this.promptSubmitted = false
+    this.sawAnyToolActivity = false
     this.hasLatePrompt = false
     this.toolResponseCount = 0
     this.emittedOutputTokens = 0
@@ -1419,6 +1504,17 @@ function isRecoverableResumeError(error) {
   return /\b(?:session[ /]resume|resume\s+capability|resuming\s+sessions)\b[\s\S]{0,80}\b(?:not\s+supported|unsupported)\b/i.test(message)
 }
 
+// Only synthetic DB resumes may treat agy's "Failed to read session" store-rejection
+// error as recoverable fallback. Parked real sessions keep store/auth/permission errors fatal.
+function isSyntheticRecoverableResumeError(error) {
+  if (isRecoverableResumeError(error)) return true
+  const message = String(error?.acpError?.message || error?.message || error || "")
+  if (/\b(?:unauthenticated|unauthorized|permission\s+denied|forbidden|auth(?:entication)?\s+(?:required|failed|expired)|not\s+signed\s+in)\b/i.test(message)) {
+    return false
+  }
+  return /\bfailed\s+to\s+read\s+session\b/i.test(message)
+}
+
 // agy states that the prompt never entered the session, so the same logical
 // request is safe to send again.
 function isPromptNotAdded(error) {
@@ -1473,9 +1569,13 @@ class Proc {
     this.fittedTools = fitProcTools(opts.tools)
     this.toolsSignature = JSON.stringify(opts.tools)
     this.workDir = opts.workDir
+    this.callerWorkDir = opts.callerWorkDir ?? opts.workDir ?? ""
     this.instructions = opts.instructions || ""
+    this.messages = Array.isArray(opts.messages) ? opts.messages : []
+    this.body = opts.body || null
     this.resumeFrom = opts.resume || null
     this.validateReplay = opts.validateReplay
+    this.validateFlattenedReplay = opts.validateFlattenedReplay || opts.validateReplay
     this.compaction = opts.compaction === true
     this.replayReason = opts.replayReason || "no_matching_session"
     this.token = randomUUID()
@@ -1494,9 +1594,20 @@ class Proc {
     this.currentSelectionKey = null
     this.instructionsInSession = false
     this.resumed = false
+    this.synthesized = false
+    this.syntheticPromptParts = null
+    this.syntheticDb = null
+    this.hasDeliveredSyntheticPrompt = false
+    this.pendingCleanupOnExit = []
+    this.losslessFallbackOnly = syntheticSessionEnabled()
+    this.probeAbort = new AbortController()
+    this.childExited = false
+    this.modelPolicy = opts.modelPolicy || sessionModelPolicy(opts.model)
+    this.autoCompact = this.modelPolicy.autoCompact
     this.child = null
     this.conn = null
     this.workspace = null
+    this.agentMdPath = null
     this.logPath = null
     this.lastUsed = Date.now()
     this.dead = false
@@ -1523,13 +1634,17 @@ class Proc {
   }
 
   async start() {
+    if (this.dead || this.stopping) throw this.deadError || new Error("stopped")
     await ensureControlServer()
+    if (this.dead || this.stopping) throw this.deadError || new Error("stopped")
     const bin = await ensureShimDir()
+    if (this.dead || this.stopping) throw this.deadError || new Error("stopped")
     sessions.set(this.token, this)
     this.workspace = await fs.promises.mkdtemp(path.join(os.tmpdir(), "magpie-agy-bridge-"))
     const agentDir = path.join(this.workspace, ".agents", "agents", AGENT_NAME)
     await fs.promises.mkdir(agentDir, { recursive: true })
-    await fs.promises.writeFile(path.join(agentDir, "agent.md"), agentDefinition(), { mode: 0o600 })
+    this.agentMdPath = path.join(agentDir, "agent.md")
+    await fs.promises.writeFile(this.agentMdPath, agentDefinition(), { mode: 0o600 })
     this.logPath = path.join(this.workspace, "agy-acp.log")
     const distro = wslDistro()
     if (this.geminiDir && distro) {
@@ -1546,12 +1661,19 @@ class Proc {
     // A named account pins this process to its own Gemini dir (own OAuth token).
     if (this.geminiDir) args.push(`--gemini_dir=${this.geminiDir}`)
     if (this.workDir) args.push("--add-dir", agentPath(this.workDir))
+    if (this.dead || this.stopping) throw this.deadError || new Error("stopped")
     try {
       const childEnv = accountEnv({ ...process.env }, this.geminiDir)
       const inheritedPath = process.env.PATH || childEnv.Path || ""
       for (const key of Object.keys(childEnv)) {
         if (/^path$/i.test(key) && key !== "PATH") delete childEnv[key]
       }
+      if (this.autoCompact.deferToAgy) {
+        logBridgeEvent(this, null, "auto_compact_deferred", "invalid_auto_compact_override")
+      }
+      const autoCompactEnv = !this.autoCompact.deferToAgy && this.autoCompact.resolvedThreshold
+        ? { AGY_CLI_AUTO_COMPACT_OVERRIDE: String(this.autoCompact.resolvedThreshold) }
+        : {}
       this.child = spawnAgy(this.agyPath, args, {
         cwd: this.workspace,
         stdio: ["pipe", "pipe", "pipe"],
@@ -1559,6 +1681,7 @@ class Proc {
         windowsHide: true,
         env: {
           ...childEnv,
+          ...autoCompactEnv,
           ...(!distro ? { PATH: bin + path.delimiter + inheritedPath } : {}),
           ...(distro ? { AGY_BRIDGE_WSL_BIN: wslPath(bin, distro) } : {}),
           AGY_BRIDGE_CONTROL_PORT: String(controlServer.address().port),
@@ -1567,11 +1690,21 @@ class Proc {
         },
       })
     } catch (error) {
+      this.childExited = true
       this.#markDead(error)
       throw error
     }
-    this.child.on("error", (error) => this.#markDead(error))
+    const markChildExited = () => {
+      this.childExited = true
+      this.#runExitCleanups()
+    }
+    this.child.once("exit", markChildExited)
+    this.child.on("error", (error) => {
+      if (!this.child?.pid) markChildExited()
+      this.#markDead(error)
+    })
     this.child.on("close", (code, signal) => {
+      markChildExited()
       if (!this.dead) {
         const detail = this.stderrTail.trim()
         this.#markDead(new Error(`agy exited (code=${code} signal=${signal})${detail ? ": " + detail.slice(-1000) : ""}`))
@@ -1595,13 +1728,16 @@ class Proc {
         `agy bridge: timed out starting agy acp after ${timeoutMs}ms; stderr tail: ${this.stderrTail.trim() || "(empty)"}`,
       )), timeoutMs)
     })
+    const handshakePromise = this.#handshake()
+    handshakePromise.catch(() => {})
     try {
-      await Promise.race([this.#handshake(), timeout])
+      await Promise.race([handshakePromise, timeout])
     } catch (error) {
+      this.#queuePendingSyntheticDb()
       if (this.dead && this.deadError && error !== this.deadError && !/timed out starting/.test(error.message)) {
         throw new Error(`agy failed before the ACP session started: ${this.deadError.message}`)
       }
-      // Cancel outstanding RPC/config waits even when the startup deadline wins.
+      // Cancel outstanding RPC/config waits and any in-flight schema probe even when the startup deadline wins.
       this.#markDead(error)
       throw error
     } finally {
@@ -1650,13 +1786,145 @@ class Proc {
       }
     }
     if (this.resumeFrom && !resumable) this.replayReason = "resume_unsupported"
+    let syntheticFallbackReason = null
+    let syntheticMode = null
+    let syntheticStepsCount = 0
+    if (!this.resumed && !this.compaction && MINIMAL_AGENT && syntheticSessionEnabled() && !wslDistro()) {
+      if (this.autoCompact.deferToAgy) {
+        syntheticFallbackReason = "invalid_auto_compact_override"
+      } else if (!resumable) {
+        syntheticFallbackReason = "acp_resume_unsupported"
+      } else if (!hasSqliteWriter()) {
+        syntheticFallbackReason = "sqlite_unavailable"
+      } else if (!isValidatedSynthesisVersion(this.agentVersion)) {
+        syntheticFallbackReason = "unvalidated_agy_version"
+      } else {
+        // Pure in-memory planning runs first (zero disk writes); provenance/size
+        // violations fail closed rather than falling back to flattened replay.
+        const { plan, history } = buildSyntheticPlan(this.body || { messages: this.messages }, {
+          callerWorkDir: this.callerWorkDir,
+          instructions: this.instructions,
+          instructionsInSession: this.instructionsInSession,
+          model: this.model || "",
+          supportsImages: this.supportsImages,
+          resolvedCompactThreshold: this.autoCompact.resolvedThreshold,
+        })
+        const probe = await verifyAgyRuntimeSchema(this.agyPath, {
+          expectedVersion: this.agentVersion,
+          signal: this.probeAbort.signal,
+        })
+        // Re-check cancellation/death strictly AFTER async schema probe and BEFORE any DB publish.
+        if (this.dead || this.stopping || this.probeAbort.signal.aborted) {
+          throw this.deadError || new Error("agy bridge: process stopped before synthetic session publish")
+        }
+        if (!probe.compatible) {
+          syntheticFallbackReason = probe.reason || "synthetic_schema_incompatible"
+          logBridgeEvent(this, null, "synthetic_fallback", syntheticFallbackReason)
+        } else {
+          let published = null
+          try {
+            const { conversationsDir } = resolveWritableConversationsDir({ geminiDir: this.geminiDir })
+            const encodedSteps = materializeSyntheticSteps(plan.steps)
+            if (this.dead || this.stopping || this.probeAbort.signal.aborted) {
+              throw this.deadError || new Error("agy bridge: process stopped before synthetic session publish")
+            }
+            published = writeSyntheticSessionDb({
+              conversationsDir,
+              workspaceDir: this.workspace,
+              agentMdPath: this.agentMdPath,
+              checkpointConfig: { maxTokenLimit: this.autoCompact.resolvedThreshold, enabled: true },
+              steps: encodedSteps,
+            })
+            this.syntheticDb = published
+          } catch (synthErr) {
+            if (synthErr instanceof SyntheticSessionError &&
+              ["synthetic_publish_unsupported", "synthetic_publish_collision", "synthetic_path_escape", "sqlite_unavailable"].includes(synthErr.code)) {
+              syntheticFallbackReason = synthErr.code
+              logBridgeEvent(this, null, "synthetic_fallback", syntheticFallbackReason)
+            } else {
+              throw synthErr
+            }
+          }
+          if (published) {
+            if (this.dead || this.stopping || this.probeAbort.signal.aborted) {
+              this.#queuePendingSyntheticDb()
+              throw this.deadError || new Error("agy bridge: process stopped before synthetic session/resume")
+            }
+            try {
+              session = await this.conn.request("session/resume", {
+                sessionId: published.sessionId,
+                cwd: wslPath(this.workspace, wslDistro()),
+                mcpServers: [],
+                ...(nativeSessionSettings(this.agentVersion) ? meta : {}),
+              })
+              if (!session || typeof session !== "object") throw new Error("empty session/resume result")
+              this.sessionId = published.sessionId
+              this.resumed = true
+              this.synthesized = true
+              syntheticMode = plan.mode
+              syntheticStepsCount = plan.steps.length
+              if (plan.mode === "synthetic") {
+                this.hasSentFirstTurn = true
+                this.expectedMessages = history.map((message) => ({ ...message }))
+                this.syntheticPromptParts = plan.finalPromptParts
+              }
+            } catch (resumeErr) {
+              // Invariant: NEVER unlink DB/sidecars while child may still hold handles.
+              // Defer owned DB removal strictly until observed child exit (even if child continues via session/new).
+              this.pendingCleanupOnExit.push(published)
+              this.syntheticDb = null
+              session = null
+              if (!isSyntheticRecoverableResumeError(resumeErr)) throw resumeErr
+              syntheticFallbackReason = "synthetic_resume_rejected"
+              logBridgeEvent(this, null, "synthetic_fallback", syntheticFallbackReason)
+            }
+          }
+        }
+      }
+    }
     if (!this.resumed) {
-      this.validateReplay?.()
+      try {
+        this.validateFlattenedReplay?.()
+      } catch (budgetErr) {
+        if (this.autoCompact.deferToAgy) {
+          throw new ConflictError(
+            "agy bridge: unrecognized AGY_CLI_AUTO_COMPACT_OVERRIDE disables synthetic replay above agy's 180 KB single-prompt limit; fix or unset AGY_CLI_AUTO_COMPACT_OVERRIDE.",
+            "invalid_auto_compact_override",
+          )
+        }
+        if (syntheticFallbackReason === "synthetic_publish_unsupported") {
+          throw new ConflictError(
+            "agy bridge: atomic no-clobber session synthesis is unavailable on this filesystem and this conversation exceeds agy's 180 KB single-prompt limit.",
+            "synthetic_publish_unsupported",
+          )
+        }
+        if (syntheticFallbackReason === "synthetic_resume_rejected") {
+          throw new ConflictError(
+            "agy bridge: agy rejected synthetic session/resume and this conversation exceeds agy's lossless 180 KB single-prompt limit.",
+            "synthetic_resume_rejected",
+          )
+        }
+        if (syntheticFallbackReason &&
+          !["acp_resume_unsupported", "unvalidated_agy_version", "sqlite_unavailable"].includes(syntheticFallbackReason)) {
+          throw new ConflictError(
+            `agy bridge: synthetic session schema check failed (${syntheticFallbackReason}) and this conversation exceeds agy's lossless 180 KB single-prompt limit.`,
+            "synthetic_schema_incompatible",
+          )
+        }
+        throw budgetErr
+      }
       session = await this.conn.request("session/new", { cwd: wslPath(this.workspace, wslDistro()), mcpServers: [], ...meta })
       if (!session?.sessionId) throw new Error("agy session/new returned no sessionId")
       this.sessionId = session.sessionId
     }
-    logBridgeEvent(this, null, this.resumed ? "resumed" : "created", this.replayReason)
+    logBridgeEvent(
+      this,
+      null,
+      this.synthesized ? "synthesized" : this.resumed ? "resumed" : "created",
+      this.replayReason,
+      {},
+      this.synthesized ? { synthetic_mode: syntheticMode, synthetic_steps: syntheticStepsCount } : {},
+    )
     // Live handshakes are authoritative for this account scope and seed the
     // same cache used by provider discovery. A late probe cannot overwrite it.
     seedOfferedModels(this.agyPath, { key: this.accountKey }, offeredModelsFromSession(session))
@@ -1824,6 +2092,7 @@ class Proc {
       throw Object.assign(new Error("unknown session"), { code: -32602 })
     }
     if (method === "session/request_permission") {
+      if (this.turn && !this.turn.done && !this.turn.finalized) this.turn.sawAnyToolActivity = true
       // Only approve explicitly identified, currently advertised client MCP tools.
       // Their execution is still delegated to the client through the MCP adapter.
       const toolName = ideToolOf(params?.toolCall)
@@ -1876,6 +2145,9 @@ class Proc {
     if (!turn || turn.done || turn.finalized) return
     const update = params.update ?? {}
     if (turn.cancelRequested || turn.steeringFallback) return
+    if (update.sessionUpdate === "tool_call" || update.sessionUpdate === "tool_call_update") {
+      turn.sawAnyToolActivity = true
+    }
     if (update.sessionUpdate === "agent_message_chunk") {
       const text = update.content?.type === "text" ? update.content.text : ""
       if (typeof text === "string" && text.length) {
@@ -2029,6 +2301,12 @@ class Proc {
         // A cancel that arrived before the prompt would be ignored by agy.
         if (turn.refusedDetail) throw this.#formatAgentError(turn.refusedDetail, turn.promptGuardMatched)
         if (turn.cancelRequested) {
+          if (this.synthesized && !this.hasDeliveredSyntheticPrompt) {
+            turn.complete({ stopReason: "cancelled" })
+            dropFromPool(this)
+            await this.stop().catch(() => {})
+            return
+          }
           if (this.hasSentFirstTurn && !turn.cancelContinuation) this.unsentPrompt = promptParts
           turn.complete({ stopReason: "cancelled" })
           return
@@ -2046,6 +2324,8 @@ class Proc {
           // A successful stdin write means the prompt may have reached agy. From
           // here on, a lost response must not cause an automatic second prompt.
           turn.promptSubmitted = true
+          this.hasDeliveredSyntheticPrompt = true
+          this.syntheticDb = null
           if (turn.promptAttempt) {
             turn.promptAttempt.submitted = true
             turn.promptAttempt.at = Date.now()
@@ -2194,11 +2474,19 @@ class Proc {
       if (turn.cancelRequested && !this.dead) {
         // ACP rejection/transport failure during cancellation is an unknown
         // outcome, not evidence that the client cancellation completed safely.
-        if (!turn.promptSubmitted) turn.complete({ stopReason: "cancelled" })
-        else turn.fail(error)
+        if (!turn.promptSubmitted) {
+          turn.complete({ stopReason: "cancelled" })
+          if (this.synthesized && !this.hasDeliveredSyntheticPrompt) {
+            dropFromPool(this)
+            await this.stop().catch(() => {})
+          }
+        } else {
+          turn.fail(error)
+        }
         return
       }
-      if (error instanceof AgentTurnError && !this.dead && !turn.calls.length) {
+      if (error instanceof AgentTurnError && !this.dead && !turn.calls.length &&
+        (!this.synthesized || this.hasDeliveredSyntheticPrompt)) {
         // agy kept the session; a different follow-up can continue in it. The
         // prompt-attempt record prevents the failed request itself being resent.
         this.expectedMessages = turn.baseHistory
@@ -2330,6 +2618,7 @@ class Proc {
     if (!turn || turn.done || turn.finalized || turn.cancelRequested || turn.steeringFallback) {
       throw new Error("agy bridge: no active turn for MCP call")
     }
+    turn.sawAnyToolActivity = true
     const name = message.name
     let args = message.arguments ?? {}
     if (!args || typeof args !== "object" || Array.isArray(args)) throw new Error("agy bridge: invalid tool arguments")
@@ -2721,6 +3010,7 @@ class Proc {
     if (this.dead) return
     this.dead = true
     this.deadError = error
+    try { this.probeAbort.abort() } catch {}
     this.invalidateCancelledTurn()
     this.continuingCancel = false
     this.conn?.close(error)
@@ -2738,7 +3028,8 @@ class Proc {
 
   canPark() {
     return !!this.sessionId && this.hasSentFirstTurn && !this.historyInvalid && !this.turn &&
-      !this.dead && !this.steering && !this.continuingCancel && Array.isArray(this.expectedMessages)
+      !this.dead && !this.steering && !this.continuingCancel && Array.isArray(this.expectedMessages) &&
+      (!this.synthesized || this.hasDeliveredSyntheticPrompt)
   }
 
   stop() {
@@ -2747,8 +3038,17 @@ class Proc {
     return this.stopPromise
   }
 
+  #queuePendingSyntheticDb() {
+    if (this.syntheticDb && !this.hasDeliveredSyntheticPrompt) {
+      this.pendingCleanupOnExit.push(this.syntheticDb)
+      this.syntheticDb = null
+    }
+  }
+
   async #stop() {
     this.stopping = true
+    this.#queuePendingSyntheticDb()
+    try { this.probeAbort.abort() } catch {}
     this.turn?.fail(new Error("stopped"))
     this.#markDead(new Error("stopped"))
     sessions.delete(this.token)
@@ -2764,7 +3064,7 @@ class Proc {
     const child = this.child
     if (child) {
       try { child.stdin?.end() } catch {}
-      const alive = () => child.exitCode === null && child.signalCode === null
+      const alive = () => child.exitCode === null && child.signalCode === null && !this.childExited
       if (alive()) {
         const closed = once(child, "close").catch(() => {})
         if (process.platform === "win32" && child.pid) {
@@ -2784,7 +3084,14 @@ class Proc {
         try { process.kill(-child.pid, "SIGKILL") } catch {}
       }
     }
+    const childConfirmedExited = !child || child.exitCode !== null || child.signalCode !== null || this.childExited
     this.child = null
+    // Invariant: NEVER unlink owned synthetic DBs while child may still be alive.
+    // If already exited, drain immediately; otherwise the child's exit/close listener drains once OS confirms exit.
+    if (childConfirmedExited) {
+      this.childExited = true
+      this.#runExitCleanups()
+    }
     if (this.workspace) {
       for (let attempt = 0; attempt < 4; attempt++) {
         try {
@@ -2797,6 +3104,13 @@ class Proc {
       }
     }
     allProcs.delete(this)
+  }
+
+  #runExitCleanups() {
+    if (!this.pendingCleanupOnExit.length) return
+    for (const entry of this.pendingCleanupOnExit.splice(0)) {
+      try { removeOwnedSyntheticDb(entry) } catch {}
+    }
   }
 }
 
@@ -3073,6 +3387,11 @@ function park(proc) {
     systemAppend: systemAppend(),
     workDir: proc.workDir,
     userCloak: USER_CLOAK,
+    modelPolicy: proc.modelPolicy ? {
+      threshold: proc.modelPolicy.threshold,
+      deferToAgy: proc.modelPolicy.deferToAgy,
+      family: proc.modelPolicy.family,
+    } : null,
     at: Date.now(),
   })
   while (parked.size > MAX_PARKED) parked.delete(parked.keys().next().value)
@@ -3085,7 +3404,8 @@ function peekParked(convKey, opts) {
   if (!entry || Date.now() - entry.at > RESUME_TTL_MS || (entry.workDir ?? null) !== (opts.workDir ?? null) ||
     entry.instructionsHash !== digest(instructionsIdentity(opts.instructions)) ||
     entry.systemAppend !== systemAppend() ||
-    entry.userCloak !== USER_CLOAK) return null
+    entry.userCloak !== USER_CLOAK ||
+    (opts.modelPolicy && !sameSessionModelPolicy(entry.modelPolicy, opts.modelPolicy))) return null
   if (entry.historyHash === digest(historyKey(opts.history))) return entry
   const ids = toolUseIdentitiesKey(opts.history)
   if (ids == null || entry.toolUseIdentitiesHash !== digest(ids) ||
@@ -3321,6 +3641,7 @@ function conversationSlot(convKey, opts, forceNew) {
   const matches = [...pool].filter(([key, proc]) => inFamily(key) && !proc.dead && !proc.retiring &&
     Array.isArray(proc.expectedMessages) &&
     proc.workDir === opts.workDir && sameInstructions(proc.instructions, opts.instructions) &&
+    (!opts.modelPolicy || sameSessionModelPolicy(proc.modelPolicy, opts.modelPolicy)) &&
     proc.matchesHistory(opts.history))
   if (matches.length === 1) return matches[0][0]
   if (matches.length > 1) throw new BusyError("agy bridge: history matches more than one conversation branch")
@@ -3379,7 +3700,7 @@ async function acquireProcLocked(agyPath, convKey, opts, isFreshConversation, fo
   if (existing && !existing.dead && existing.turn) {
     const lineage = lineageVerdict(existing, existing.turn, opts)
     if (lineage === "fork") {
-      opts.validateReplay?.()
+      opts.validateReplay?.(existing)
       opts.replayReason = "lineage_fork"
       const orphan = existing.turn
       if (!staleTurnVerdict(existing, orphan).stale && !pendingCallsAnsweredIn(orphan, opts.history)) {
@@ -3407,17 +3728,20 @@ async function acquireProcLocked(agyPath, convKey, opts, isFreshConversation, fo
         matchedHistory = opts.messages.slice(0, k)
       }
     }
+    const policyMatches = !opts.modelPolicy || sameSessionModelPolicy(existing.modelPolicy, opts.modelPolicy)
     const compatible = !forceNew && !existing.dead && !existing.retiring && !existing.staleCredential &&
       existing.workDir === opts.workDir && sameInstructions(existing.instructions, opts.instructions) &&
+      policyMatches &&
       existing.matchesHistory(matchedHistory)
     if (compatible && !(isFreshConversation && existing.hasSentFirstTurn)) {
       await existing.updateTools(opts.tools)
       return { proc: existing, history: matchedHistory }
     }
-    opts.validateReplay?.()
+    opts.validateReplay?.(existing)
     opts.replayReason ||= existing.dead ? "process_dead"
       : existing.workDir !== opts.workDir ? "work_dir_changed"
-      : !sameInstructions(existing.instructions, opts.instructions) ? "instructions_changed" : "history_changed"
+      : !sameInstructions(existing.instructions, opts.instructions) ? "instructions_changed"
+      : !policyMatches ? "model_policy_changed" : "history_changed"
     logBridgeEvent(existing, existing.turn, "replay", opts.replayReason)
     existing.retiring = true
     dropFromPool(existing)
@@ -3431,12 +3755,22 @@ async function acquireProcLocked(agyPath, convKey, opts, isFreshConversation, fo
   }
   const resume = forceNew || isFreshConversation ? null : reserveParked(convKey, opts)
   const proc = new Proc(agyPath, convKey, { ...opts, resume })
+  const startSignal = opts.startSignal || null
+  const onStartAbort = startSignal
+    ? () => proc.fail(startSignal.reason || new Error("request aborted before prompt submission"))
+    : null
+  if (onStartAbort) {
+    if (startSignal.aborted) onStartAbort()
+    else startSignal.addEventListener("abort", onStartAbort, { once: true })
+  }
   try {
     await proc.start()
   } catch (error) {
     restoreParked(resume)
     await proc.stop().catch(() => {})
     throw error
+  } finally {
+    if (onStartAbort) startSignal.removeEventListener("abort", onStartAbort)
   }
   commitParked(resume)
   pool.set(convKey, proc)
@@ -4799,6 +5133,16 @@ function isReplayUserTask(message) {
   })
 }
 
+
+// Lossless flattened replay renderer (zero tool-body stripping and zero exchange
+// dropping). Used to admit synthetic-fallback requests so fallback never silently
+// discards intermediate history.
+function renderLosslessReplayPromptParts(body, callerWorkDir, instructionsInSession) {
+  return mergePromptParts(
+    renderInitialPromptParts(body, callerWorkDir, instructionsInSession, false),
+    outputFormatReminder(body),
+  )
+}
 // Try lossless replay, then compact tool skeletons, then the newest complete
 // exchanges. Keep the opening context, summaries and latest exchange intact.
 // This also lets client summarization requests recover from oversized history.
@@ -5521,7 +5865,7 @@ async function measuredUsage(turn, step, content, result) {
     local_context_estimate: last.context,
     declared_context_window: contextWindow(
       turn.proc.currentModel,
-      resolveModelMetadata(turn.proc.currentModel, getCachedCloudCodeModels({ key: turn.proc.accountKey }))?.context,
+      resolveModelMetadata(turn.proc.currentModel)?.context,
     ),
   })
   return {
@@ -5758,7 +6102,8 @@ function makeAnthropicStream(proc, turn, body, msgId, signal, step = turn.regist
             // so retire it and replay on a fresh process (which reloads the
             // refreshed token file) once, instead of failing the turn.
             if (retryInitialAuth && blockIndex === 0 && !open && !responseContent.length &&
-              turn.promptCount === 1 && !turn.calls.length && event.error?.code === "upstream_unauthenticated") {
+              turn.promptCount === 1 && !turn.calls.length && !turn.sawAnyToolActivity &&
+              event.error?.code === "upstream_unauthenticated") {
               const retryFn = retryInitialAuth
               retryInitialAuth = null
               try {
@@ -5987,14 +6332,20 @@ function streamResponse(proc, turn, body, signal, retryInitialAuth = null) {
 async function beginTurn(proc, history, body, callerWorkDir, model, selection, promptAttempt = null, promptGuardMatched = false, cancelContinuation = false) {
   const flattened = proc.pendingFlattenedTurn
   proc.pendingFlattenedTurn = null
+  const syntheticParts = proc.syntheticPromptParts
+  proc.syntheticPromptParts = null
   const contentParts = cancelContinuation
     ? mergePromptParts([{ type: "text", text: CANCEL_CONTINUATION_PROMPT }], outputFormatReminder(body))
-    : proc.hasSentFirstTurn
-      ? mergePromptParts(renderContinuedTurnParts(flattened ? [flattened, ...body.messages.slice(1)] : body.messages.slice(history.length)), outputFormatReminder(body))
-      : renderReplayPromptParts(body, callerWorkDir, proc.instructionsInSession,
-        proc.instructionsInSession ? proc.instructions : "")
+    : syntheticParts
+      ? syntheticParts
+      : proc.hasSentFirstTurn
+        ? mergePromptParts(renderContinuedTurnParts(flattened ? [flattened, ...body.messages.slice(1)] : body.messages.slice(history.length)), outputFormatReminder(body))
+        : proc.losslessFallbackOnly
+          ? renderLosslessReplayPromptParts(body, callerWorkDir, proc.instructionsInSession)
+          : renderReplayPromptParts(body, callerWorkDir, proc.instructionsInSession,
+            proc.instructionsInSession ? proc.instructions : "")
   if (promptHasImage(contentParts) && !proc.supportsImages) {
-    if (!proc.hasSentFirstTurn) {
+    if (!proc.hasSentFirstTurn || (proc.synthesized && !proc.hasDeliveredSyntheticPrompt)) {
       dropFromPool(proc)
       await proc.stop().catch(() => {})
     }
@@ -6093,12 +6444,6 @@ function expandHome(value) {
 export const AntigravityBridgePlugin = async (input = {}, options = {}) => {
   const magpie = !!input.magpie
   keepAgyCurrent(findAgy)
-  if (magpie) void startContextService({
-    port: options?.contextPort,
-    unavailableReason: wslDistro() ? "wsl" : null,
-    runtimeMode: () => cachedAgyPath ? (cachedAgyUnlocked ? "unlocked" : "default") : "not-selected",
-    log: message => console.error(`[antigravity-bridge] ${message}`),
-  })
   const native = magpie && !wslDistro()
   const boundAccount = (auth, options) => {
     if (wslDistro()) {
@@ -6126,7 +6471,6 @@ export const AntigravityBridgePlugin = async (input = {}, options = {}) => {
     forgetAccountState(account ?? (wanted == null ? null : { name, key: null }))
     if (account) nativeUsage.delete(account.key)
     forgetStoredSignIn({ dead: true })
-    invalidateModelMetadataCache()
     if (retire) await retireAccountProcs(name)
   }
   const importEntries = async (entries, { signal, replace = false } = {}) => {
@@ -6164,7 +6508,6 @@ export const AntigravityBridgePlugin = async (input = {}, options = {}) => {
       invalidateAccounts()
       forgetAccountState({ name, key: null })
       forgetStoredSignIn({ dead: true })
-      invalidateModelMetadataCache()
     },
   })
   return {
@@ -6400,12 +6743,48 @@ export const AntigravityBridgePlugin = async (input = {}, options = {}) => {
                   entry.turn.touchClient()
                 }
               }
-              const acquireOpts = { model, selection, tools, workDir, instructions, history: trailing.history,
-                messages: body.messages, layout, nonstream: body.stream === false,
+              const modelPolicy = sessionModelPolicy(model)
+              const validateLosslessFlattenedReplay = () => validateAcpPromptBudget(
+                renderLosslessReplayPromptParts(body, callerWorkDir, systemAppend() && !!instructions),
+                systemAppend() ? instructions : "", body)
+              const validateFlattenedReplay = () => syntheticSessionEnabled()
+                ? validateLosslessFlattenedReplay()
+                : validateAcpPromptBudget(
+                    renderReplayPromptParts(body, callerWorkDir, systemAppend() && !!instructions, instructions),
+                    systemAppend() ? instructions : "", body)
+              const validateReplay = (existingProc = null) => {
+                if (modelPolicy.deferToAgy) {
+                  try { return validateLosslessFlattenedReplay() } catch {
+                    throw new ConflictError(
+                      "agy bridge: unrecognized AGY_CLI_AUTO_COMPACT_OVERRIDE disables synthetic replay above agy's 180 KB single-prompt limit; fix or unset AGY_CLI_AUTO_COMPACT_OVERRIDE.",
+                      "invalid_auto_compact_override",
+                    )
+                  }
+                }
+                const versionKnown = existingProc?.agentVersion || ""
+                const cachedProbe = getCachedSchemaProbe(agy, versionKnown)
+                const synthEligible = MINIMAL_AGENT &&
+                  syntheticSessionEnabled() &&
+                  !wslDistro() &&
+                  hasSqliteWriter() &&
+                  (!versionKnown || isValidatedSynthesisVersion(versionKnown)) &&
+                  cachedProbe?.compatible !== false
+                if (!synthEligible) return validateFlattenedReplay()
+                const { plan } = buildSyntheticPlan(body, {
+                  callerWorkDir,
+                  instructions,
+                  instructionsInSession: systemAppend() && !!instructions,
+                  model,
+                  supportsImages: existingProc ? existingProc.supportsImages : true,
+                  resolvedCompactThreshold: modelPolicy.autoCompact.resolvedThreshold,
+                })
+                return plan.stats.totalTextBytes
+              }
+              const acquireOpts = { model, selection, modelPolicy, tools, workDir, callerWorkDir, instructions, history: trailing.history,
+                messages: body.messages, body, layout, nonstream: body.stream === false,
                 account: account.name, accountKey: account.key, geminiDir: account.dir, userId: body.metadata?.user_id || "",
-                validateReplay: () => validateAcpPromptBudget(
-                  renderReplayPromptParts(body, callerWorkDir, systemAppend() && !!instructions, instructions),
-                  systemAppend() ? instructions : "", body) }
+                startSignal: init.signal || null,
+                validateReplay, validateFlattenedReplay }
               const claim = (continuationOpts = null) => {
                 if (!promptAttempt) {
                   const key = promptAttemptKey(convKey, body, trailing, model, selection, tools, instructions)
@@ -6474,9 +6853,10 @@ export const AntigravityBridgePlugin = async (input = {}, options = {}) => {
                   }
                   if (!interrupted) proc.validateResults(results)
                   const sameSession = historyMatches && proc.workDir === workDir && sameInstructions(proc.instructions, instructions)
+                  const policyMatches = sameSessionModelPolicy(proc.modelPolicy, modelPolicy)
                   const knownTools = new Set(proc.tools.map(tool => tool.name))
                   const toolsGrew = tools.some(tool => !knownTools.has(tool.name))
-                  const canSteer = interrupted && !toolsGrew && sameSession && !proc.dead &&
+                  const canSteer = interrupted && !toolsGrew && sameSession && policyMatches && !proc.dead &&
                     turn.calls.every(call => call.result || rawResults.some(item => item.call === call))
                   // Answered IDs remain registered for duplicate validation,
                   // but a request ending at an earlier step cannot replace the
@@ -6488,7 +6868,7 @@ export const AntigravityBridgePlugin = async (input = {}, options = {}) => {
                     if (replayHistoryProblem(body, resultBlocks)) {
                       throw new ConflictError("agy bridge: incomplete tool history. Stop resending it; continue from the last self-consistent message.", "tool_history_incomplete")
                     }
-                    acquireOpts.validateReplay()
+                    acquireOpts.validateReplay(proc)
                     acquireOpts.ownerKey = `${convKey}:fork:${randomUUID()}`
                     acquireOpts.replayReason = "historical_tool_fork"
                     logBridgeEvent(proc, turn, "isolated", acquireOpts.replayReason, acquireOpts)
@@ -6508,10 +6888,11 @@ export const AntigravityBridgePlugin = async (input = {}, options = {}) => {
                     if (replayHistoryProblem(body, resultBlocks)) {
                       throw new ConflictError("agy bridge: incomplete tool history. Stop resending it; continue from the last self-consistent message.", "tool_history_incomplete")
                     }
-                    acquireOpts.validateReplay()
+                    acquireOpts.validateReplay(proc)
                     acquireOpts.replayReason = proc.dead ? "process_dead" : !historyMatches ? "history_changed"
                       : toolsGrew ? "tools_grew" : proc.workDir !== workDir ? "work_dir_changed"
                       : !sameInstructions(proc.instructions, instructions) ? "instructions_changed"
+                      : !policyMatches ? "model_policy_changed"
                       : turn.done ? "tool_turn_ended" : turn.cancelRequested ? "tool_turn_cancelling" : "incomplete_tool_results"
                     logBridgeEvent(proc, turn, "replay", acquireOpts.replayReason)
                     claim()
@@ -6564,7 +6945,7 @@ export const AntigravityBridgePlugin = async (input = {}, options = {}) => {
                     // newer call. The result IDs are no longer in the live MCP
                     // registry. Keep that live head intact and replay this
                     // snapshot in an isolated fork instead of wedging it with 409.
-                    acquireOpts.validateReplay()
+                    acquireOpts.validateReplay(proc)
                     acquireOpts.ownerKey = `${convKey}:fork:${randomUUID()}`
                     acquireOpts.replayReason = "orphan_historical_results"
                     logBridgeEvent(proc, proc.turn, "isolated", acquireOpts.replayReason, acquireOpts)
@@ -6664,8 +7045,7 @@ export const AntigravityBridgePlugin = async (input = {}, options = {}) => {
           const offeredPromise = agy && !blocked
             ? probeOfferedModels(agy, account, configuredTimeout("AGY_BRIDGE_MODEL_PROBE_WAIT_MS", MODEL_PROBE_WAIT_MS))
             : Promise.resolve(null)
-          const cloudPromise = blocked ? Promise.resolve(null) : fetchCloudCodeModels(account, agy)
-          const [catalog, offered, cloudData] = await Promise.all([catalogPromise, offeredPromise, cloudPromise])
+          const [catalog, offered] = await Promise.all([catalogPromise, offeredPromise])
           const offeredIds = new Set((offered || []).map(item => item.id))
           // ACP is an optional confirmation. Unknown/empty/failed probes must
           // never narrow the CLI catalog (notably Claude, Sonnet and GPT-OSS).
@@ -6678,7 +7058,7 @@ export const AntigravityBridgePlugin = async (input = {}, options = {}) => {
             const id = !native && account.name ? `${account.name}/${model.id}` : model.id
             const name = !native && account.name ? `[${account.name}] ${model.name}` : model.name
             const variantIds = [...(catalog.routes.get(model.id)?.byEffort?.values() || [])]
-            const meta = resolveModelMetadata(model.id, cloudData, variantIds)
+            const meta = resolveModelMetadata(model.id, variantIds)
             const context = contextWindow(model.id, meta?.context)
             const output = meta?.output > 0 ? meta.output : 0
             const hasReasoning = isReasoningModel(model.id, model.variants)
@@ -6734,7 +7114,7 @@ function jsonError(status, message, code, optionsOrNoRetry = false) {
   )
 }
 
-process.once("exit", () => {
+function onProcessExit() {
   for (const proc of allProcs) {
     try { proc.child?.kill("SIGKILL") } catch {}
     if (proc.workspace) {
@@ -6744,6 +7124,29 @@ process.once("exit", () => {
   if (shimDir) {
     try { fs.rmSync(shimDir, { recursive: true, force: true }) } catch {}
   }
-})
+}
+process.once("exit", onProcessExit)
+
+export async function shutdownBridge() {
+  process.off("exit", onProcessExit)
+  const procs = [...allProcs]
+  pool.clear()
+  await Promise.allSettled(procs.map(proc => proc.stop()))
+  const srv = controlServer
+  controlServer = null
+  controlServerPromise = null
+  if (srv) {
+    await new Promise(resolve => {
+      try { srv.close(() => resolve()) } catch { resolve() }
+    })
+  }
+  const pendingShim = shimDirPromise
+  shimDirPromise = null
+  const dir = shimDir || (pendingShim ? await pendingShim.catch(() => null) : null)
+  shimDir = null
+  if (dir) {
+    try { fs.rmSync(dir, { recursive: true, force: true }) } catch {}
+  }
+}
 
 export default { id: PROVIDER_ID, server: AntigravityBridgePlugin }

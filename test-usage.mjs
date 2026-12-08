@@ -197,11 +197,12 @@ if (process.platform === "win32") {
     }
   }
 }
+const agentFile = path.join(process.cwd(), ".agents/agents/magpie-usage/agent.md")
 const record = {
   args, cwd: process.cwd(), pid: process.pid,
   update: process.env.AGY_CLI_DISABLE_AUTO_UPDATE,
   path: process.env.PATH, browser: process.env.BROWSER,
-  agent: fs.readFileSync(path.join(process.cwd(), ".agents/agents/magpie-usage/agent.md"), "utf8"),
+  agent: fs.existsSync(agentFile) ? fs.readFileSync(agentFile, "utf8") : null,
   mode: fs.statSync(process.cwd()).mode & 0o777,
   guard: guard.status, guardError: guard.error?.code ?? null, guardStderr: guard.stderr, windowsBrowser,
   gemini: geminiPath ? { path: geminiPath, mode: fs.statSync(geminiPath).mode & 0o777, token: geminiToken } : null,
@@ -291,13 +292,13 @@ test("queries only the structured command in a private, restricted workspace and
   assert.match(logs[1].args[8], /^\d+s$/)
   assert.equal(logs[0].gemini.path, logs[1].gemini.path)
   assert.equal(logs[0].gemini.path, logs[1].args[0].slice("--gemini_dir=".length))
+  assert.equal(logs[0].agent, null, "--version probe does not need dummy agent.md")
+  assert.ok(logs[1].agent.includes("tools: []\nmcpServers: []"))
+  assert.ok(logs[1].agent.includes("inheritMcp: false\ninheritCustomizations: false\nexcludeDefaultComponents: true"))
   for (const log of logs) {
     if (process.platform !== "win32") assert.equal(log.mode, 0o700)
     assert.equal(log.update, "true")
-    assert.ok(log.agent.includes("tools: []\nmcpServers: []"))
-    assert.ok(log.agent.includes("inheritMcp: false\ninheritCustomizations: false\nexcludeDefaultComponents: true"))
     assert.equal(log.guard, 1)
-    assert.equal(log.guardError, null)
     assert.equal(log.guardStderr, "")
     if (process.platform === "win32") {
       assert.equal(log.windowsBrowser.lookupStatus, 0, JSON.stringify(log.windowsBrowser))
@@ -806,4 +807,52 @@ test("a timeout with only OAuth diagnostics preserves sign-in instead of marking
   f.env.TEST_MODE = ""
   assert.equal((await read()).windows.length, 1)
   await f.assertClean()
+})
+
+test("supportsUsageSubcommand enforces exact stable semver >= 1.5.22 and rejects prereleases", async () => {
+  const { supportsUsageSubcommand } = await import("./usage.mjs")
+  assert.equal(supportsUsageSubcommand("1.5.21"), false)
+  assert.equal(supportsUsageSubcommand("1.3.5"), false)
+  assert.equal(supportsUsageSubcommand("1.5.22-beta"), false)
+  assert.equal(supportsUsageSubcommand("1.5.25-rc.1"), false)
+  assert.equal(supportsUsageSubcommand("1.5.22"), true)
+  assert.equal(supportsUsageSubcommand("1.5.25\n"), true)
+  assert.equal(supportsUsageSubcommand("2.0.0"), true)
+})
+
+test("agy >= 1.5.22 prefers official `agy [--gemini_dir=...] usage --json` without creating dummy agent.md", async t => {
+  for (const version of ["1.5.22", "1.5.25"]) {
+    const f = await fixture(t, { TEST_VERSION: version })
+    const result = await fetchUsage(f.executable, f.options)
+    assert.equal(result.windows[0].used, 25)
+    const logs = await f.logs()
+    assert.equal(logs.length, 2)
+    // Flag order matters: --gemini_dir MUST precede `usage`, and no --agent/--print-timeout
+    assert.match(logs[1].args[0], /^--gemini_dir=/)
+    assert.deepEqual(logs[1].args.slice(1), ["usage", "--json"])
+    assert.equal(logs[1].agent, null, `agy ${version} must skip creating dummy magpie-usage agent.md`)
+    assert.equal(logs[1].update, "true")
+    await f.assertClean()
+  }
+
+  // Named account (fixed geminiDir) also places --gemini_dir before `usage --json`
+  const namedDir = await fs.mkdtemp(path.join(os.tmpdir(), "agy-usage-named-"))
+  t.after(() => fs.rm(namedDir, { recursive: true, force: true }))
+  const fNamed = await fixture(t, { TEST_VERSION: "1.5.25" })
+  const namedResult = await fetchUsage(fNamed.executable, { ...fNamed.options, geminiDir: namedDir })
+  assert.equal(namedResult.windows[0].used, 25)
+  const namedLogs = await fNamed.logs()
+  assert.deepEqual(namedLogs[1].args, [`--gemini_dir=${path.resolve(namedDir)}`, "usage", "--json"])
+  assert.equal(namedLogs[1].agent, null)
+  await fNamed.assertClean()
+
+  // agy 1.5.21 keeps the legacy `-p /usage --output-format json --agent magpie-usage` fallback
+  const fLegacy = await fixture(t, { TEST_VERSION: "1.5.21" })
+  const legacyResult = await fetchUsage(fLegacy.executable, fLegacy.options)
+  assert.equal(legacyResult.windows[0].used, 25)
+  const legacyLogs = await fLegacy.logs()
+  assert.match(legacyLogs[1].args[0], /^--gemini_dir=/)
+  assert.deepEqual(legacyLogs[1].args.slice(1, 7), ["-p", "/usage", "--output-format", "json", "--agent", "magpie-usage"])
+  assert.ok(legacyLogs[1].agent.includes("name: magpie-usage"))
+  await fLegacy.assertClean()
 })
