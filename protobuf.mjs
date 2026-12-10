@@ -5,7 +5,7 @@ import { pathToFileURL } from "node:url"
 // Media, CortexErrorDetails, ChatToolCall, or CheckpointConfig wire encodings.
 // Promoting a new agy version into this list requires running the drift runbook's
 // static descriptor check + isolated live canary (docs/agy-drift-runbook.md).
-export const VALIDATED_SYNTHESIS_VERSIONS = Object.freeze(["1.5.25"])
+export const VALIDATED_SYNTHESIS_VERSIONS = Object.freeze(["1.5.25", "1.5.28"])
 
 // Exact version matching after trimming whitespace and optional leading "v".
 // Never strips -prerelease or +build suffixes: "1.5.25-beta" MUST NOT match "1.5.25".

@@ -335,7 +335,7 @@ Magpie 另有插件并发上限 16。池满时优先淘汰空闲进程，然后�
   为 `1,048,576`、`claude-sonnet-5-5` / `claude-opus-5-5` 为 `1,000,000`、`gpt-oss-120b-medium`
   始终封顶 `131,072`）。`AGY_BRIDGE_CONTEXT_WINDOW` 可作为可选上限（1–1,048,576）。
 - **原生 SQLite/protobuf 会话合成（`session/resume`）：** 仅当 `agy` 版本命中显式验证白名单
-  （`VALIDATED_SYNTHESIS_VERSIONS`，初始为 `1.5.25`）且通过零额度隔离 `session/new` schema 探测时启用：
+  （`VALIDATED_SYNTHESIS_VERSIONS`，当前为 `1.5.25`、`1.5.28`）且通过零额度隔离 `session/new` schema 探测时启用：
   - 解析并透传官方 `AGY_CLI_AUTO_COMPACT_OVERRIDE`（支持 `700000`、`800K`、`0.5M`、`80%`），
     并在合成的 `CheckpointConfig`（`enabled: true`）中写入完全一致的阈值；非法语法自动降级交由
     `agy` 处理且不启用合成提升。

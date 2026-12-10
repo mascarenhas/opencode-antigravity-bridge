@@ -805,7 +805,7 @@ policy.
 
 Binary patching (`context-unlock` / `agy-patch.py`) has been removed completely.
 Instead, on validated unmodified `agy` versions (`VALIDATED_SYNTHESIS_VERSIONS`,
-initially `1.5.25`) that also pass a cached zero-token sterile `session/new`
+currently `1.5.25`, `1.5.28`) that also pass a cached zero-token sterile `session/new`
 schema probe, the bridge synthesizes ordinary `agy` SQLite/protobuf sessions and
 opens them via ACP `session/resume`:
 

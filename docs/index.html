@@ -408,7 +408,7 @@ footer .wrap{display:flex;flex-wrap:wrap;justify-content:space-between;gap:16px}
       <div><strong>1,048,576</strong><span lang="zh-CN">默认上限（受模型静态规格与 <code>AGY_BRIDGE_CONTEXT_WINDOW</code> 约束）</span><span lang="en">default ceiling (upper-bounded by model metadata and <code>AGY_BRIDGE_CONTEXT_WINDOW</code>)</span></div>
       <div><strong>2.40 MiB</strong><span lang="zh-CN">无伪造 <code>gen_metadata</code> 时的首轮合成文本硬门槛（1M 阈值）</span><span lang="en">enforced Turn-1 synthetic text guard without fabricated <code>gen_metadata</code> (at 1M)</span></div>
       <div><strong>131,072</strong><span lang="zh-CN">GPT-OSS 始终封顶</span><span lang="en">GPT-OSS cap, always</span></div>
-      <div><strong>1.5.25</strong><span lang="zh-CN">当前通过静态描述符 + 实机金丝雀验证的未修改 agy 版本</span><span lang="en">currently validated unmodified agy version (static descriptors + live canary)</span></div>
+      <div><strong>1.5.25 / 1.5.28</strong><span lang="zh-CN">当前通过静态描述符 + 实机金丝雀验证的未修改 agy 版本</span><span lang="en">currently validated unmodified agy versions (static descriptors + live canary)</span></div>
     </div>
     <p class="note">
       <span lang="zh-CN">已移除 <code>context-unlock</code> 二进制补丁与直连 CloudCode 元数据请求。通过显式版本白名单与零额度隔离 schema 探测后，桥会合成原生 SQLite/protobuf 会话并由 <code>session/resume</code> 打开；<code>AGY_CLI_AUTO_COMPACT_OVERRIDE</code> 会同时透传并写入一致的 <code>CheckpointConfig</code>。升级校验见 <code>docs/agy-drift-runbook.md</code>：</span>

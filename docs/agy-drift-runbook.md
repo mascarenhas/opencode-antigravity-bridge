@@ -4,7 +4,7 @@ This bridge uses **unmodified** official `agy` binaries (`v0.10.0+`). Binary pat
 
 Instead, the bridge synthesizes ordinary `agy` SQLite/protobuf session databases and opens them through `agy acp`'s supported `session/resume` RPC. Because on-disk SQLite schemas and nested protobuf encodings are internal to `agy`, production session synthesis is gated by a **two-part fail-closed runtime guard**:
 
-1. **Explicit validated version allowlist** (`VALIDATED_SYNTHESIS_VERSIONS` in `protobuf.mjs`, initially `["1.5.25"]`). Exact `major.minor.patch` match only — prereleases such as `1.5.25-beta` are never admitted automatically.
+1. **Explicit validated version allowlist** (`VALIDATED_SYNTHESIS_VERSIONS` in `protobuf.mjs`, currently `["1.5.25", "1.5.28"]`). Exact `major.minor.patch` match only — prereleases such as `1.5.25-beta` or `1.5.28-beta` are never admitted automatically.
 2. **Sterile `session/new` schema probe** (`verifyAgyRuntimeSchema()` in `session-synth.mjs`), cached per binary identity `(realpath, size, mtimeMs, agentVersion)`, verifying `PRAGMA user_version = 1`, all 7 SQLite tables/columns, 2 indexes, `trajectory_meta (4, 17)`, outer `trajectory_metadata_blob` wire tags, and ACP `sessionCapabilities.resume`.
 
 > **Important:** An empty-DB `session/new` probe verifies SQLite DDL, outer metadata tags, and ACP capabilities **only**. It cannot by itself prove that nested `Step`, `Media`, `CortexErrorDetails`, `ChatToolCall`, or `CheckpointConfig` encodings are unchanged across a new `agy` release. That is why unknown versions fail closed with **zero synthetic DB writes** until promoted through all three steps below.
