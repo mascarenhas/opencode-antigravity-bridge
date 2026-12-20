@@ -13,6 +13,16 @@ test("KNOWN_MODEL_LIMITS includes verified Gemini 4 Neon and orchestrator entrie
     output: 262_144,
     supportsImages: true,
   })
+  assert.deepEqual(KNOWN_MODEL_LIMITS["gemini-helium"], {
+    context: 1_048_576,
+    output: 262_144,
+    supportsImages: true,
+  })
+  assert.deepEqual(KNOWN_MODEL_LIMITS["gemini-4-helium"], {
+    context: 1_048_576,
+    output: 262_144,
+    supportsImages: true,
+  })
 })
 
 test("resolveModelMetadata resolves models purely locally with zero network or OAuth reads", () => {
@@ -24,6 +34,16 @@ test("resolveModelMetadata resolves models purely locally with zero network or O
   }
   try {
     assert.deepEqual(resolveModelMetadata("gemini-4-neon-high"), {
+      context: 1_048_576,
+      output: 262_144,
+      supportsImages: true,
+    })
+    assert.deepEqual(resolveModelMetadata("gemini-helium-xhigh"), {
+      context: 1_048_576,
+      output: 262_144,
+      supportsImages: true,
+    })
+    assert.deepEqual(resolveModelMetadata("gemini-4-helium-high"), {
       context: 1_048_576,
       output: 262_144,
       supportsImages: true,
@@ -62,6 +82,7 @@ test("resolveModelMetadata resolves models purely locally with zero network or O
 
 test("isReasoningModel identifies reasoning models and multi-variant groups", () => {
   assert.equal(isReasoningModel("gemini-4-neon", undefined), true)
+  assert.equal(isReasoningModel("gemini-helium", undefined), true)
   assert.equal(isReasoningModel("gemini-pro-orchestrator-neon", undefined), true)
   assert.equal(isReasoningModel("claude-opus-4-6-thinking", undefined), true)
   assert.equal(isReasoningModel("claude-sonnet-5-5", ["low", "high"]), true)

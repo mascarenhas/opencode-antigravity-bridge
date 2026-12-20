@@ -8,6 +8,8 @@ export const KNOWN_MODEL_LIMITS = Object.freeze({
   "gemini-pro-orchestrator-neon": { context: 1_048_576, output: 262_144, supportsImages: true },
   "gemini-4-carbon": { context: 1_048_576, output: 262_144, supportsImages: true },
   "gemini-4-argon": { context: 1_048_576, output: 65_536, supportsImages: true },
+  "gemini-helium": { context: 1_048_576, output: 262_144, supportsImages: true },
+  "gemini-4-helium": { context: 1_048_576, output: 262_144, supportsImages: true },
   "gemini-4-hydrogen": { context: 1_048_576, output: 262_144, supportsImages: true },
   "gemini-pro-orchestrator": { context: 1_048_576, output: 262_144, supportsImages: true },
   "gemini-pro-orchestrator-argon": { context: 1_048_576, output: 65_536, supportsImages: true },
