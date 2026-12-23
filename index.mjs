@@ -1557,7 +1557,7 @@ class Proc {
   constructor(agyPath, convKey, opts) {
     this.agyPath = agyPath
     this.convKey = convKey
-    this.userId = opts.userId || ""
+    this.clientId = opts.clientId || ""
     this.openingText = openingTextOf(opts.messages?.[0])
     this.openingImages = openingImagesOf(opts.messages?.[0])
     this.account = opts.account || null
@@ -2272,6 +2272,8 @@ class Proc {
 
   recordToolResults(turn, messages) {
     if (this.turn === turn) this.expectedMessages = messages.map((message) => ({ ...message }))
+    const answer = trailingMessages({ messages }).messages
+    for (const call of turn.calls) if (call.result) call.answeredWith ??= answer
   }
 
   recordAssistantResponse(turn, content) {
@@ -2642,6 +2644,7 @@ class Proc {
       ready: true,
       socket,
       result: null,
+      answeredWith: null,
       deferred: false,
       lateDelivered: false,
       deadline: null,
@@ -3576,7 +3579,7 @@ async function withAcquireLock(key, fn) {
 
 function findFlattenedProc(opts) {
   const candidates = [...pool.values()].filter(proc => !proc.dead && !proc.retiring && !proc.staleCredential && !proc.turn && !proc.steering && !proc.continuingCancel && proc.hasSentFirstTurn &&
-    (proc.account || null) === (opts.account || null) && proc.agyPath === findAgy() && proc.userId === (opts.userId || "") &&
+    (proc.account || null) === (opts.account || null) && proc.agyPath === findAgy() && proc.clientId === (opts.clientId || "") &&
     proc.workDir === opts.workDir && proc.model === opts.model && proc.toolsSignature === JSON.stringify(opts.tools) &&
     sameInstructions(proc.instructions, opts.instructions) && isContinuedOpening(proc, opts.messages?.[0]))
   candidates.sort((a, b) => b.openingText.length - a.openingText.length)
@@ -4481,10 +4484,14 @@ function lastAssistantCalls(messages) {
     ? message.content.filter(block => block.type === "tool_use") : [])
 }
 
-function matchToolResults(body, blocks, accountName = null) {
-  // A tool result only ever belongs to the account that issued the call; a
-  // continuation addressed to another account must not match it.
-  const own = (match) => match && (match.proc.account ?? null) === (accountName ?? null) ? match : undefined
+// A tool call belongs to the account and client conversation it was issued to.
+// Its ID alone proves neither: a forked conversation carries the same IDs.
+function servesClient(proc, accountName, clientId) {
+  return (proc.account ?? null) === (accountName ?? null) && (proc.clientId || "") === (clientId || "")
+}
+
+function matchToolResults(body, blocks, accountName = null, clientId = "") {
+  const own = (match) => match && servesClient(match.proc, accountName, clientId) ? match : undefined
   const direct = blocks.map(block => ({ block, match: own(toolCalls.get(block.tool_use_id)) }))
   if (direct.every(item => item.match)) return direct
   const { history } = trailingMessages(body)
@@ -4494,7 +4501,7 @@ function matchToolResults(body, blocks, accountName = null) {
     blocks.some(block => !byID.has(block.tool_use_id))) return direct
   let found = null
   for (const proc of allProcs) {
-    if ((proc.account ?? null) !== (accountName ?? null)) continue
+    if (!servesClient(proc, accountName, clientId)) continue
     if (!proc.turn || proc.turn.finalized || !proc.matchesHistory(history)) continue
     const shown = lastAssistantCalls(proc.expectedMessages)
     if (shown.length !== calls.length || shown.some((call, index) =>
@@ -4506,6 +4513,39 @@ function matchToolResults(body, blocks, accountName = null) {
     found = mapped
   }
   return found || direct
+}
+
+// What a client sent beside its tool results, in canonical history form.
+function followUpBlocks(messages) {
+  const others = messages.map((message) => Array.isArray(message.content)
+    ? { ...message, content: message.content.filter((block) => block?.type !== "tool_result") } : message)
+  return JSON.parse(historyKey(others)).flatMap((row) => row.content.map((block) => ({ role: row.role, ...block })))
+}
+
+function startsWithBlocks(blocks, prefix) {
+  return prefix.every((block, index) => {
+    const other = blocks[index]
+    if (index === prefix.length - 1 && block.type === "text" && other?.type === "text" && other.role === block.role) {
+      return other.text.startsWith(block.text)
+    }
+    return stableJSON(other) === stableJSON(block)
+  })
+}
+
+// True when an already answered step is answered again with another follow-up
+// than the live turn took: a different branch of the conversation. A changed
+// result alone is a conflicting duplicate, and unchanged results with more (or
+// less) after them still belong to the live turn.
+function branchesFromAnsweredStep(matches, messages) {
+  const answered = matches.filter(({ match }) => match.call.answeredWith)
+  if (!answered.length) return false
+  const incoming = followUpBlocks(messages)
+  return answered.some(({ block, match: { call } }) => {
+    const recorded = followUpBlocks(call.answeredWith)
+    if (stableJSON(recorded) === stableJSON(incoming)) return false
+    return JSON.stringify(toolResult(block)) !== JSON.stringify(call.clientResult) ||
+      !(startsWithBlocks(incoming, recorded) || startsWithBlocks(recorded, incoming))
+  })
 }
 
 // Normalize opening system blocks before canonicalBody() flattens their
@@ -4562,6 +4602,14 @@ function sameInstructions(a, b) {
   return instructionsIdentity(a) === instructionsIdentity(b)
 }
 
+// The session and subagent the client named in its own headers, as Magpie
+// passes them on; "" when it named neither.
+function clientSession(init) {
+  const headers = new Headers(init?.headers || {})
+  const named = ["x-magpie-session", "x-magpie-subagent"].map((name) => headers.get(name) || "")
+  return named.some(Boolean) ? JSON.stringify(named) : ""
+}
+
 // The model is not part of the key: agy switches models inside a live session.
 function conversationKey(rawBody) {
   const body = canonicalBody(rawBody)
@@ -4609,7 +4657,7 @@ function canContinueCancelledAttempt(attempt, agy, opts) {
   if (!proc || proc.dead || proc.stopping || proc.retiring || proc.compaction || proc.historyInvalid) return false
   if (!proc.hasSentFirstTurn || !proc.sessionId || proc.turn || proc.steering || proc.continuingCancel) return false
   if (pool.get(proc.convKey) !== proc || proc.cancelledTurn?.attempt !== attempt) return false
-  if ((proc.account ?? null) !== (opts.account ?? null) || proc.agyPath !== agy || proc.userId !== (opts.userId || "")) return false
+  if (!servesClient(proc, opts.account, opts.clientId) || proc.agyPath !== agy) return false
   if (proc.workDir !== opts.workDir || !sameInstructions(proc.instructions, opts.instructions)) return false
   if (proc.toolsSignature !== JSON.stringify(opts.tools)) return false
   if (proc.currentModel !== opts.model ||
@@ -6678,8 +6726,15 @@ export const AntigravityBridgePlugin = async (input = {}, options = {}) => {
               return jsonError(error.statusCode ?? 502, error.message, error.code, error.noRetry)
             }
             const selection = { model: requestedModel, effort: requestedEffort(body) }
-            // Accounts never share conversations, pooled processes or dedup state.
-            const convKey = account.name ? `account:${account.name}::${conversationKey(body)}` : conversationKey(body)
+            // Accounts never share conversations, pooled processes or dedup state,
+            // and neither do client sessions. A fork repeats its parent's opening,
+            // history and tool-call IDs, so only the names a client gives itself
+            // tell them apart: these headers and metadata.user_id, where Claude
+            // Code and omp put their session ID.
+            const session = clientSession(init)
+            const clientId = JSON.stringify([body.metadata?.user_id || "", session])
+            const convKey = (account.name ? `account:${account.name}::` : "") +
+              (session ? `session:${digest(session)}::` : "") + conversationKey(body)
             const trailing = trailingMessages(body)
             const isFresh = trailing.history.length === 0
             const resultBlocks = extractToolResults(body)
@@ -6712,8 +6767,7 @@ export const AntigravityBridgePlugin = async (input = {}, options = {}) => {
                 const { proc } = await acquireProc(agy, key, {
                   model, selection, tools: [], workDir, instructions: COMPACTION_INSTRUCTIONS,
                   history: [], messages: body.messages, compaction: true,
-                  account: account.name, accountKey: account.key, geminiDir: account.dir,
-                  userId: body.metadata?.user_id || "",
+                  account: account.name, accountKey: account.key, geminiDir: account.dir, clientId,
                 }, true, true)
                 try {
                   if (init.signal?.aborted) throw init.signal.reason || new Error("request aborted before compaction")
@@ -6739,7 +6793,7 @@ export const AntigravityBridgePlugin = async (input = {}, options = {}) => {
                   if (block?.type !== "tool_use") continue
                   const entry = toolCalls.get(block.id)
                   if (!entry || entry.call.clientSeen) continue
-                  if ((entry.proc.account ?? null) !== (account.name ?? null)) continue
+                  if (!servesClient(entry.proc, account.name, clientId)) continue
                   entry.call.clientSeen = true
                   entry.turn.touchClient()
                 }
@@ -6783,7 +6837,7 @@ export const AntigravityBridgePlugin = async (input = {}, options = {}) => {
               }
               const acquireOpts = { model, selection, modelPolicy, tools, workDir, callerWorkDir, instructions, history: trailing.history,
                 messages: body.messages, body, layout, nonstream: body.stream === false,
-                account: account.name, accountKey: account.key, geminiDir: account.dir, userId: body.metadata?.user_id || "",
+                account: account.name, accountKey: account.key, geminiDir: account.dir, clientId,
                 startSignal: init.signal || null,
                 validateReplay, validateFlattenedReplay }
               const claim = (continuationOpts = null) => {
@@ -6808,10 +6862,26 @@ export const AntigravityBridgePlugin = async (input = {}, options = {}) => {
                 }
                 return beginTurn(proc, history, body, callerWorkDir, model, selection, promptAttempt, promptGuardMatched, acquireOpts.cancelContinuation)
               }
+              // Replay this request in a session of its own, leaving the live
+              // turn it shares history with untouched.
+              const isolate = (proc, reason) => {
+                if (replayHistoryProblem(body, resultBlocks)) {
+                  throw new ConflictError("agy bridge: incomplete tool history. Stop resending it; continue from the last self-consistent message.", "tool_history_incomplete")
+                }
+                acquireOpts.validateReplay(proc)
+                acquireOpts.ownerKey = `${convKey}:fork:${randomUUID()}`
+                acquireOpts.replayReason = reason
+                logBridgeEvent(proc, proc.turn, "isolated", reason, acquireOpts)
+              }
               if (resultBlocks.length) {
-                const matches = matchToolResults(body, resultBlocks, account.name)
+                const matches = matchToolResults(body, resultBlocks, account.name, clientId)
                 const found = matches.filter((item) => item.match)
-                if (found.length) {
+                const answeredElsewhere = found.length === matches.length &&
+                  found.every((item) => item.match.turn === found[0].match.turn) &&
+                  branchesFromAnsweredStep(found, trailing.messages)
+                if (answeredElsewhere) {
+                  isolate(found[0].match.proc, "answered_step_fork")
+                } else if (found.length) {
                   if (found.length !== matches.length) {
                     return jsonError(409, "agy bridge: some tool results do not belong to the active response")
                   }
@@ -6866,13 +6936,7 @@ export const AntigravityBridgePlugin = async (input = {}, options = {}) => {
                     (item.call.mcpResponded && !item.call.deferred)) &&
                     turn.calls.some(call => !call.result && !rawResults.some(item => item.call === call))
                   if (historicalFork) {
-                    if (replayHistoryProblem(body, resultBlocks)) {
-                      throw new ConflictError("agy bridge: incomplete tool history. Stop resending it; continue from the last self-consistent message.", "tool_history_incomplete")
-                    }
-                    acquireOpts.validateReplay(proc)
-                    acquireOpts.ownerKey = `${convKey}:fork:${randomUUID()}`
-                    acquireOpts.replayReason = "historical_tool_fork"
-                    logBridgeEvent(proc, turn, "isolated", acquireOpts.replayReason, acquireOpts)
+                    isolate(proc, "historical_tool_fork")
                   } else if (canSteer) {
                     // The cancellation fallback repeats current results because
                     // AGY may replace them with a cancellation. Native steering
@@ -6946,10 +7010,7 @@ export const AntigravityBridgePlugin = async (input = {}, options = {}) => {
                     // newer call. The result IDs are no longer in the live MCP
                     // registry. Keep that live head intact and replay this
                     // snapshot in an isolated fork instead of wedging it with 409.
-                    acquireOpts.validateReplay(proc)
-                    acquireOpts.ownerKey = `${convKey}:fork:${randomUUID()}`
-                    acquireOpts.replayReason = "orphan_historical_results"
-                    logBridgeEvent(proc, proc.turn, "isolated", acquireOpts.replayReason, acquireOpts)
+                    isolate(proc, "orphan_historical_results")
                   } else if (!canReplayUnmatchedFork(proc, body, resultBlocks, acquireOpts)) {
                     const recovered = await recoverStaleTurn({ agy, convKey, proc, turn: proc.turn,
                       body, resultBlocks, acquireOpts, isFresh, begin, claim })

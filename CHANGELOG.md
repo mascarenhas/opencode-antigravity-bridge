@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.10.1
+
+- **Fix forks made while a tool call is running:** A forked conversation (an omp swarm worker or `/tan`, a Claude Code forked subagent) repeats its parent's `tool_use` ID with a placeholder result. The bridge matched that ID to the parent's live turn, so the fork either failed with 409 `conflicting duplicate result` or took over the parent's session, after which the parent's real result was rejected or replayed in a new one. Tool calls now belong to the client conversation they were issued to, named by `metadata.user_id`, `x-magpie-session` and `x-magpie-subagent`. Each fork runs in its own session and the parent keeps its live turn. All three names must stay the same across a conversation's requests; changing any of them starts a new one.
+- **Let same-named branches diverge:** When a client gives no session name, or reuses one, a request that answers an already answered step of the live turn with different follow-up content now runs in its own session instead of returning 409. If its follow-up matches the live turn's and only a result changed, it is still a 409.
+- Conversations that arrive with a Magpie session header get a new conversation key, so each one open across the upgrade replays its history once.
+
 ## 0.10.0
 
 - **Remove binary patching (`context-unlock`) entirely:** Deleted `context-unlock.mjs`, `vendor/agy-context-unlock/`, the Magpie context-settings UI (`context-ui-service.mjs`, `ui/`), and `agy-bridge context` CLI subcommands. The bridge always runs the official unmodified `agy` binary.

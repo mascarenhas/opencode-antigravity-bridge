@@ -1727,9 +1727,13 @@ for (const [summaryTool, withNotice] of [[false, false], [true, false], [false, 
     logs().filter(event => event.type === "mcpResult" && event.convId === primary.convId).length === 1)
   if (withNotice) {
     const changed = structuredClone(summary)
-    changed.messages.at(-2).content[0].content = "conflicting historical result"
-    check(`${label}: a changed historical result remains a conflict`, (await callFetch(changed)).status === 409 &&
-      fs.existsSync(primary.cwd))
+    changed.messages.at(-2).content[0].content = "different historical result"
+    const changedResponse = await callFetch(changed)
+    await readSSE(changedResponse)
+    const changedPrompt = lastOf("user")
+    check(`${label}: a branch with a different historical result runs beside the primary`, changedResponse.status === 200 &&
+      ![primary.convId, side.convId].includes(changedPrompt.convId) && changedPrompt.text.includes("different historical result") &&
+      fs.existsSync(primary.cwd) && logs().filter(event => event.type === "mcpResult" && event.convId === primary.convId).length === 1)
   }
 
   const completed = { body: summary, events: summaryEvents }
@@ -1754,6 +1758,147 @@ for (const [summaryTool, withNotice] of [[false, false], [true, false], [false, 
   const mainFollow = (await readSSE(await callFetch(nextTurn(mainResult, mainDone, "MEMORY primary follow-up")))).events
   check(`${label}: the main follow-up retains its original session`, stopOf(mainFollow) === "end_turn" &&
     inits().length === beforeFollow && lastOf("user").convId === primary.convId)
+}
+
+// A client can fork a conversation while its tool call is still running. The
+// copy carries the same opening, history and tool_use ID, then answers the call
+// with a placeholder and goes on with instructions of its own.
+{
+  const timeout = process.env.AGY_BRIDGE_TOOL_TIMEOUT_MS
+  process.env.AGY_BRIDGE_TOOL_TIMEOUT_MS = "30000"
+  const { default: forkDefault } = await import("./index.mjs?mid-turn-fork")
+  process.env.AGY_BRIDGE_TOOL_TIMEOUT_MS = timeout
+  const forkLoader = await (await forkDefault.server({}, {})).auth.loader(async () => ({ key: "agy" }))
+  const send = async ({ body, headers = {} }) => {
+    const response = await forkLoader.fetch("agy://local/messages", { method: "POST", headers, body: JSON.stringify(body) })
+    if (response.status !== 200) return { status: response.status, events: [], error: await response.text() }
+    return { status: 200, events: (await readSSE(response)).events }
+  }
+  const placeholder = "Owned by the parent session, which may still be running this tool; its outcome is unknown."
+  const forkOf = (request, events, brief, identity = {}) => {
+    const body = continuation(request.body, events, placeholder, { isError: true })
+    body.messages.push({ role: "user", content: "Pinned context for the fork." }, { role: "user", content: brief })
+    return { body: { ...body, ...identity.body }, headers: { ...request.headers, ...identity.headers } }
+  }
+  const delivered = owner => logs().filter(event => event.type === "mcpResult" && event.convId === owner.convId)
+    .map(event => event.result.content[0].text)
+  const promptWith = text => logs().filter(event => event.type === "user" && event.text.includes(text))
+  const said = results => results.map(result => `${result.status} ${stopOf(result.events)} ${result.error || ""}`).join(" | ")
+  const session = id => ({ body: { metadata: { user_id: JSON.stringify({ session_id: id }) } } })
+
+  for (const [label, parentIdentity, childIdentity] of [
+    ["metadata session", session("parent"), index => session(`child-${index}`)],
+    ["Magpie session header", { headers: { "x-magpie-session": "parent" } }, index => ({ headers: { "x-magpie-session": `child-${index}` } })],
+    ["Magpie subagent header", { ...session("shared"), headers: { "x-magpie-session": "shared" } }, index => ({ headers: { "x-magpie-subagent": `agent-${index}` } })],
+    ["metadata spelled like a session header", { headers: { "x-magpie-session": "spelled" } }, index => ({
+      headers: { "x-magpie-session": "" }, body: { metadata: { user_id: [
+        JSON.stringify({ session: "spelled", subagent: "", user: "" }), JSON.stringify(["", JSON.stringify(["spelled", ""])])][index] } } })],
+  ]) {
+    const parent = { headers: parentIdentity.headers, body: { model, system: "fork system", tools: [echoTool],
+      messages: [{ role: "user", content: `ESCCALL fork by ${label}` }], ...parentIdentity.body } }
+    const pending = (await send(parent)).events
+    const owner = inits().at(-1)
+    const before = inits().length
+    const brief = `Same brief for both forks by ${label}.`
+    const forks = [0, 1].map(index => forkOf(parent, pending, brief, childIdentity(index)))
+    const children = await Promise.all(forks.map(send))
+    const childPrompts = promptWith(brief)
+    check(`${label}: parallel forks of a pending turn each run in a session of their own`,
+      children.every(child => child.status === 200 && stopOf(child.events) === "end_turn") && inits().length === before + 2 &&
+      new Set(childPrompts.map(event => event.convId)).size === 2 && childPrompts.every(event => event.convId !== owner.convId), said(children))
+    check(`${label}: forks leave the parent's call pending`, fs.existsSync(owner.cwd) && delivered(owner).length === 0)
+
+    const answered = { ...parent, body: continuation(parent.body, pending, "real parent result") }
+    const done = await send(answered)
+    check(`${label}: the parent finishes in its own session with the real result`, done.status === 200 &&
+      stopOf(done.events) === "end_turn" && inits().length === before + 2 && delivered(owner).join() === "real parent result", said([done]))
+
+    await send({ ...parent, body: nextTurn(answered.body, done.events, "parent follow-up") })
+    check(`${label}: the parent's next prompt reuses its session`, inits().length === before + 2 && lastOf("user").convId === owner.convId)
+    await send({ ...forks[0], body: nextTurn(forks[0].body, children[0].events, "fork follow-up") })
+    check(`${label}: a fork's next prompt reuses the fork's session`, inits().length === before + 2 &&
+      childPrompts.some(event => event.convId === lastOf("user").convId))
+  }
+
+  {
+    const parent = { body: { model, system: "parent system", tools: [echoTool], ...session("racing-parent").body,
+      messages: [{ role: "user", content: "ESCCALL racing fork" }] } }
+    const pending = (await send(parent)).events
+    const owner = inits().at(-1)
+    const results = await Promise.all([
+      forkOf(parent, pending, "Racing fork one.", { body: { ...session("racing-one").body, system: "worker system" } }),
+      { body: continuation(parent.body, pending, "racing real result") },
+      forkOf(parent, pending, "Racing fork two.", { body: { ...session("racing-two").body, system: "worker system" } }),
+    ].map(send))
+    check("a parent's result racing two forks completes all three", results.every(result => result.status === 200 &&
+      stopOf(result.events) === "end_turn") && delivered(owner).join() === "racing real result", said(results))
+  }
+
+  // Without a session name the bridge sees one conversation answered twice.
+  for (const [label, metadata] of [["unnamed", undefined], ["same-session", { user_id: "one-session" }]]) {
+    const parent = { body: { model, metadata, tools: [echoTool], messages: [{ role: "user", content: `TWOSTEP ${label} late fork` }] } }
+    const first = (await send(parent)).events
+    const owner = inits().at(-1)
+    const second = { body: continuation(parent.body, first, "late step one") }
+    const secondEvents = (await send(second)).events
+    const forks = ["one", "two"].map(name => forkOf(parent, first, `Late ${label} fork ${name}.`))
+    const children = await Promise.all(forks.map(send))
+    check(`${label} forks of an answered step run beside the newer pending call`,
+      children.every(child => child.status === 200 && stopOf(child.events) === "tool_use") &&
+      ["one", "two"].every(name => promptWith(`Late ${label} fork ${name}.`).every(event => event.convId !== owner.convId)) &&
+      delivered(owner).join() === "late step one", said(children))
+    const retry = await send({ body: continuation(parent.body, first, "changed step one") })
+    check(`${label} retry with a changed result is still a conflicting duplicate`, retry.status === 409 &&
+      /conflicting duplicate result/.test(retry.error), said([retry]))
+    const finished = await Promise.all([
+      drive(second.body, secondEvents, "late step two", async body => forkLoader.fetch("agy://local/messages", { method: "POST", body: JSON.stringify(body) })),
+      ...forks.map((fork, index) => drive(fork.body, children[index].events, `fork ${index} tool result`,
+        async body => forkLoader.fetch("agy://local/messages", { method: "POST", body: JSON.stringify(body) }))),
+    ])
+    check(`${label} parent and forks each finish with their own tool results`, finished.every(item => stopOf(item.events) === "end_turn") &&
+      delivered(owner).join() === "late step one,late step two")
+  }
+
+  {
+    // The client renames the call's ID when it answers. A fork copied before
+    // that still carries the original ID; splitting a text block is no branch.
+    const parent = { body: { model, tools: [echoTool], messages: [{ role: "user", content: "TWOSTEP renamed answered step" }] } }
+    const first = (await send(parent)).events
+    const owner = inits().at(-1)
+    const second = { body: continuation(parent.body, first, "renamed step one") }
+    second.body.messages.at(-2).content.find(block => block.type === "tool_use").id = "TU-renamed-step"
+    second.body.messages.at(-1).content[0].tool_use_id = "TU-renamed-step"
+    second.body.messages.at(-1).content.push({ type: "text", text: "<system-reminder>same notice</system-reminder>" })
+    const secondEvents = (await send(second)).events
+    const fork = await send(forkOf(parent, first, "Fork copied before the rename."))
+    check("a fork carrying the call's original ID runs in its own session", fork.status === 200 && stopOf(fork.events) === "tool_use" &&
+      promptWith("Fork copied before the rename.").every(event => event.convId !== owner.convId), said([fork]))
+    const retry = { body: continuation(parent.body, first, "changed renamed step one") }
+    retry.body.messages.at(-1).content.push({ type: "text", text: "<system-reminder>same " }, { type: "text", text: "notice</system-reminder>" })
+    const conflict = await send(retry)
+    check("a changed result beside reformatted text is still a conflicting duplicate", conflict.status === 409 &&
+      /conflicting duplicate result/.test(conflict.error), said([conflict]))
+    const done = await send({ body: continuation(second.body, secondEvents, "renamed step two") })
+    check("the renamed parent finishes its newer call in its own session", stopOf(done.events) === "end_turn" &&
+      delivered(owner).length === 2 && delivered(owner)[0].startsWith("renamed step one") && delivered(owner)[1] === "renamed step two", said([done]))
+  }
+
+  {
+    // Indistinguishable from user steering, so the fork continues the live turn.
+    // The parent's real answer must then run on its own instead of failing.
+    const parent = { body: { model, tools: [echoTool], messages: [{ role: "user", content: "TWOSTEP unnamed early fork" }] } }
+    const pending = (await send(parent)).events
+    const owner = inits().at(-1)
+    const fork = forkOf(parent, pending, "Early fork brief.")
+    const child = await send(fork)
+    const before = inits().length
+    const answered = await send({ body: continuation(parent.body, pending, "real result after the fork") })
+    const replay = lastOf("user")
+    check("an unnamed parent answering after its fork continues in a separate session", child.status === 200 && answered.status === 200 &&
+      inits().length === before + 1 && replay.convId !== owner.convId && replay.text.includes("real result after the fork") &&
+      !replay.text.includes("Early fork brief."), said([child, answered]))
+    check("the fork's turn survives the parent's answer", fs.existsSync(owner.cwd) && !delivered(owner).includes("real result after the fork"))
+  }
 }
 
 {
@@ -1831,8 +1976,8 @@ for (const [summaryTool, withNotice] of [[false, false], [true, false], [false, 
 }
 
 {
-  const bodyA = { model, metadata: { user_id: "ambiguous-A" }, messages: [{ role: "user", content: "TOOL identical history" }], tools: [echoTool] }
-  const bodyB = { ...bodyA, metadata: { user_id: "ambiguous-B" } }
+  const bodyA = { model, system: "ambiguous A", messages: [{ role: "user", content: "TOOL identical history" }], tools: [echoTool] }
+  const bodyB = { ...bodyA, system: "ambiguous B" }
   const [a, b] = await Promise.all([callFetch(bodyA), callFetch(bodyB)])
   const [eventsA, eventsB] = await Promise.all([readSSE(a), readSSE(b)])
   const ambiguous = continuation(bodyA, eventsA.events, "ambiguous-output")
@@ -1845,6 +1990,25 @@ for (const [summaryTool, withNotice] of [[false, false], [true, false], [false, 
   ])
   const delivered = logs().filter(event => event.type === "mcpResult").slice(-2).map(event => event.result.content[0].text).sort()
   check("ambiguity leaves both original calls intact", finals.every(final => stopOf(final.events) === "end_turn") && delivered.join(",") === "unambiguous-A,unambiguous-B")
+}
+
+{
+  const bodyA = { model, metadata: { user_id: "renamed-A" }, messages: [{ role: "user", content: "TOOL identical named history" }], tools: [echoTool] }
+  const bodyB = { ...bodyA, metadata: { user_id: "renamed-B" } }
+  const eventsA = (await readSSE(await callFetch(bodyA))).events
+  const ownerA = inits().at(-1)
+  const eventsB = (await readSSE(await callFetch(bodyB))).events
+  const ownerB = inits().at(-1)
+  const results = owner => logs().filter(event => event.type === "mcpResult" && event.convId === owner.convId).map(event => event.result.content[0].text).join()
+  const renamed = continuation(bodyA, eventsA, "renamed-output-A")
+  renamed.messages.at(-2).content.find(block => block.type === "tool_use").id = "TU-renamed-A"
+  renamed.messages.at(-1).content[0].tool_use_id = "TU-renamed-A"
+  const response = await callFetch(renamed)
+  const final = (await readSSE(response)).events
+  check("a named client's renamed call reaches only its own session", response.status === 200 && stopOf(final) === "end_turn" &&
+    results(ownerA) === "renamed-output-A" && results(ownerB) === "", `got ${response.status}`)
+  const other = (await readSSE(await callFetch(continuation(bodyB, eventsB, "output-B")))).events
+  check("the other client's identical call still completes", stopOf(other) === "end_turn" && results(ownerB) === "output-B")
 }
 
 {

@@ -698,6 +698,16 @@ Set `AGY_BRIDGE_WSL_DISTRO=<distro>` before starting Magpie on Windows. `AGY_PAT
   Later prompts select a branch by its history, and completed branches have
   separate snapshots for resume after eviction or restart. Ambiguous history
   matches are not guessed.
+- **Conversations forked during a tool call** repeat the parent's `tool_use` ID,
+  usually with a placeholder result. A tool call accepts results only from the
+  client conversation it was issued to, named by `metadata.user_id` and by the
+  `x-magpie-session` and `x-magpie-subagent` headers. The fork replays its
+  history in its own session and the parent's call stays pending. All three
+  names must stay the same across a conversation's requests; changing any of
+  them starts a new conversation. If a client
+  names no session, or reuses one, a fork that arrives before the parent's
+  result looks like user steering and continues the live turn; the parent's
+  result then replays in a separate session.
 - **Queued user text beside a live `tool_result`**, before or after the result
   in the same message, uses native steering when supported, including complete
   deferred results. The next choice is cancel/settle/prompt in the same session.
@@ -716,8 +726,12 @@ Set `AGY_BRIDGE_WSL_DISTRO=<distro>` before starting Magpie on Windows. `AGY_PAT
   call use the user-steering path described above.
 - **Ambiguous or unrecognized rewritten tool IDs** are not guessed. Ambiguous
   matches return 503; unrecognized results that conflict with a pending pooled
-  conversation return 409. Conflicting duplicates and mixed-conversation result
-  batches also remain 409 errors.
+  conversation return 409. Mixed-conversation result batches also remain 409
+  errors, as do conflicting duplicates: two different results for one call in a
+  request, or a step the live turn already has results for, sent again with only
+  a result changed. The comparison is with what the live turn accepted, not with
+  earlier replays. If the content beside the results differs too, the request is
+  a separate branch and gets its own session.
 - **One Google account by default.** agy owns the default sign-in; the bridge
   never calls ACP `authenticate` (it switches agy to a different sign-in path)
   and relies on the CLI's existing login. Multiple accounts are supported via

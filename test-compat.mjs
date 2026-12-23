@@ -19,8 +19,8 @@ let source = fs.readFileSync(entry, "utf8")
 source = source.replace(/from "(\.\/[^"\n]+)"/g, (_, target) => `from ${JSON.stringify(new URL(target, entry).href)}`)
 source = source.replace('new URL("./package.json", import.meta.url)', JSON.stringify(fileURLToPath(new URL("./package.json", entry))))
 source += "\nexport { Turn, Proc, estimateInputTokens, responseUsage, streamResponse, maxProcs, detachedEvictMs, evictLRU, pool, reclaimedRoutes, rememberReclaimedRoute, matchingReclaimedRoute, conversationKey, probeOfferedModels, getAccounts, promptAttempts, claimPromptAttempt, settlePromptAttempt, releasePromptAttempt, retire, acquireProcLocked, stableJSON, digest };\n"
-fs.writeFileSync(path.join(workspace, "bridge.mjs"), source + "\nexport { inspectToolTurn, matchToolResults, historyKey, allProcs, toolCalls, renderInitialPromptParts, renderContinuedTurnParts, toolResult, withStateLock, execOnce, normalizeTools, validatePromptBudget, validateAcpPromptBudget, renderReplayPromptParts, lastAgentError, lastAgentErrorSync };\n")
-const { inspectToolTurn, matchToolResults, historyKey, allProcs, toolCalls, renderInitialPromptParts, renderContinuedTurnParts, toolResult, withStateLock, execOnce, normalizeTools, validatePromptBudget, validateAcpPromptBudget, renderReplayPromptParts, lastAgentError, lastAgentErrorSync } = await import(pathToFileURL(path.join(workspace, "bridge.mjs")).href)
+fs.writeFileSync(path.join(workspace, "bridge.mjs"), source + "\nexport { inspectToolTurn, matchToolResults, branchesFromAnsweredStep, historyKey, allProcs, toolCalls, renderInitialPromptParts, renderContinuedTurnParts, toolResult, withStateLock, execOnce, normalizeTools, validatePromptBudget, validateAcpPromptBudget, renderReplayPromptParts, lastAgentError, lastAgentErrorSync };\n")
+const { inspectToolTurn, matchToolResults, branchesFromAnsweredStep, historyKey, allProcs, toolCalls, renderInitialPromptParts, renderContinuedTurnParts, toolResult, withStateLock, execOnce, normalizeTools, validatePromptBudget, validateAcpPromptBudget, renderReplayPromptParts, lastAgentError, lastAgentErrorSync } = await import(pathToFileURL(path.join(workspace, "bridge.mjs")).href)
 after(() => fs.rmSync(workspace, { recursive: true, force: true }))
 
 const { Turn, Proc, estimateInputTokens, responseUsage, streamResponse, maxProcs, detachedEvictMs, evictLRU, pool, reclaimedRoutes, rememberReclaimedRoute, matchingReclaimedRoute, conversationKey, probeOfferedModels, getAccounts } = await import(pathToFileURL(path.join(workspace, "bridge.mjs")).href)
@@ -29,7 +29,7 @@ const { promptAttempts, claimPromptAttempt, settlePromptAttempt, releasePromptAt
 function cancelledFixture(key) {
   const messages = [{ role: "user", content: "original request " + "x".repeat(1_000_000) }]
   const opts = { messages, history: [], tools: [], model: "test-model", selection: { model: "test-model", effort: "high" },
-    instructions: "test instructions", workDir: workspace, account: null, userId: "cancel-test" }
+    instructions: "test instructions", workDir: workspace, account: null, clientId: "cancel-test" }
   const proc = new Proc("fake-agy", key, opts)
   proc.hasSentFirstTurn = true
   proc.sessionId = key + "-session"
@@ -883,6 +883,26 @@ test("a partial ID rename maps by full history without discarding the live ID an
     allProcs.delete(proc)
     calls.forEach(call => toolCalls.delete(call.id))
   }
+})
+
+test("an answered step branches on its follow-up, never on result order or text splits", () => {
+  const result = (id, content) => ({ type: "tool_result", tool_use_id: id, content })
+  const user = (...content) => [{ role: "user", content }]
+  const text = value => ({ type: "text", text: value })
+  const answeredWith = user(result("a", "old"), result("b", "same"), text("same notice"))
+  const calls = new Map(answeredWith[0].content.slice(0, 2).map(block =>
+    [block.tool_use_id, { answeredWith, clientResult: toolResult(block) }]))
+  const branches = messages => branchesFromAnsweredStep(messages.flatMap(message => message.content)
+    .filter(block => block.type === "tool_result").map(block => ({ block, match: { call: calls.get(block.tool_use_id) } })), messages)
+  const a = result("a", "new")
+  const b = result("b", "same")
+  assert.equal(branches(answeredWith), false)
+  assert.equal(branches(user(b, a, text("same notice"))), false, "reordered results")
+  assert.equal(branches(user(a, b, text("same "), text("notice"))), false, "split text")
+  assert.equal(branches([...user(a, b), ...user(text("same notice"))]), false, "split messages")
+  assert.equal(branches([...answeredWith, ...user(text("then continue"))]), false, "extended live step")
+  assert.equal(branches([...user(a, b, text("same notice")), ...user(text("new brief"))]), true, "changed result with a new brief")
+  assert.equal(branches(user(result("a", "old"), b, text("other brief"))), true, "same results with another brief")
 })
 
 test("history replay keeps image bytes between their original surrounding text", () => {
