@@ -275,19 +275,23 @@ process.stdin.on("data", chunk => {
 }
 
 test("version allowlist enforces exact stable major.minor.patch and rejects prereleases like 1.5.25-beta", () => {
-  assert.deepEqual(VALIDATED_SYNTHESIS_VERSIONS, ["1.5.25", "1.5.28", "1.6.1"])
+  assert.deepEqual(VALIDATED_SYNTHESIS_VERSIONS, ["1.5.25", "1.5.28", "1.6.1", "1.6.4"])
   assert.equal(normalizeValidatedVersion("1.5.25"), "1.5.25")
   assert.equal(normalizeValidatedVersion("  v1.5.25  "), "1.5.25")
   assert.equal(normalizeValidatedVersion("1.5.28"), "1.5.28")
   assert.equal(normalizeValidatedVersion("  v1.5.28  "), "1.5.28")
   assert.equal(normalizeValidatedVersion("1.6.1"), "1.6.1")
   assert.equal(normalizeValidatedVersion("  v1.6.1  "), "1.6.1")
+  assert.equal(normalizeValidatedVersion("1.6.4"), "1.6.4")
+  assert.equal(normalizeValidatedVersion("  v1.6.4  "), "1.6.4")
   assert.equal(isValidatedSynthesisVersion("1.5.25"), true)
   assert.equal(isValidatedSynthesisVersion("v1.5.25"), true)
   assert.equal(isValidatedSynthesisVersion("1.5.28"), true)
   assert.equal(isValidatedSynthesisVersion("v1.5.28"), true)
   assert.equal(isValidatedSynthesisVersion("1.6.1"), true)
   assert.equal(isValidatedSynthesisVersion("v1.6.1"), true)
+  assert.equal(isValidatedSynthesisVersion("1.6.4"), true)
+  assert.equal(isValidatedSynthesisVersion("v1.6.4"), true)
 
   // Prereleases, build suffixes, older/newer versions, and malformed strings MUST NOT match
   for (const rejected of [
@@ -304,12 +308,18 @@ test("version allowlist enforces exact stable major.minor.patch and rejects prer
     "1.6.1-rc.1",
     "1.6.1+build.123",
     "v1.6.1-alpha",
+    "1.6.4-beta",
+    "1.6.4-rc.1",
+    "1.6.4+build.123",
+    "v1.6.4-alpha",
     "1.5.24",
     "1.5.26",
     "1.5.27",
     "1.5.29",
     "1.6.0",
     "1.6.2",
+    "1.6.3",
+    "1.6.5",
     "1.4.12",
     "",
     null,
